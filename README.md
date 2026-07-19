@@ -37,6 +37,34 @@ Built for big files (design target: 2–25 GB):
 pip install .
 ```
 
+### Docker (no local install)
+
+If you'd rather not install FFmpeg, MKVToolNix and Python yourself, run
+everything in a container. The image bundles all of them.
+
+```sh
+docker build -t audio-sync .
+```
+
+Mount the folder holding your media at `/data` (the container's working
+directory) and pass plain file names. The entrypoint is the `audio-sync`
+command itself, so everything after the image name is just its arguments:
+
+```sh
+# list tracks
+docker run --rm -v "$PWD:/data" audio-sync tracks movie-eng.mkv movie-ger.mkv
+
+# sync and merge (output lands next to your inputs)
+docker run --rm -v "$PWD:/data" audio-sync \
+    sync movie-eng.mkv movie-ger.mkv -o merged.mkv
+```
+
+Or with Docker Compose (put your files in `./media`):
+
+```sh
+docker compose run --rm audio-sync sync fileA.mkv fileB.mkv -o merged.mkv
+```
+
 ## Usage
 
 Inspect the tracks of your files first:
