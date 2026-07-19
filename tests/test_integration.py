@@ -7,7 +7,7 @@ import pytest
 from audiosync.analysis import extract_envelope, find_offset
 from audiosync.cli import main
 from audiosync.probe import probe
-from tests.conftest import OFFSET_S, requires_ffmpeg
+from tests.conftest import OFFSET_S, requires_ffmpeg, requires_mkvmerge
 
 
 @requires_ffmpeg
@@ -28,7 +28,7 @@ def test_detects_known_offset(media):
     assert res.peak_ratio > 1.5
 
 
-@requires_ffmpeg
+@requires_mkvmerge
 def test_sync_end_to_end(media, tmp_path: Path):
     out = tmp_path / "synced.mkv"
     rc = main([
@@ -50,7 +50,7 @@ def test_sync_end_to_end(media, tmp_path: Path):
     assert abs(res.offset) <= 0.02
 
 
-@requires_ffmpeg
+@requires_mkvmerge
 def test_reference_b(media, tmp_path: Path):
     out = tmp_path / "synced_refb.mkv"
     rc = main([
@@ -66,7 +66,7 @@ def test_reference_b(media, tmp_path: Path):
     assert abs(find_offset(env_ref, env_other, 0.01).offset) <= 0.02
 
 
-@requires_ffmpeg
+@requires_mkvmerge
 def test_keep_selection(media, tmp_path: Path):
     out = tmp_path / "kept.mkv"
     rc = main([
@@ -81,7 +81,7 @@ def test_keep_selection(media, tmp_path: Path):
     assert info.subtitles[0].language == "ger"
 
 
-@requires_ffmpeg
+@requires_mkvmerge
 def test_discard_selection(media, tmp_path: Path):
     out = tmp_path / "discarded.mkv"
     rc = main([
@@ -97,7 +97,7 @@ def test_discard_selection(media, tmp_path: Path):
     assert info.subtitles[0].language == "eng"
 
 
-@requires_ffmpeg
+@requires_mkvmerge
 def test_language_track_selection(media, tmp_path: Path):
     out = tmp_path / "bylang.mkv"
     rc = main([
@@ -111,7 +111,7 @@ def test_language_track_selection(media, tmp_path: Path):
     assert [t.language for t in info.audio] == ["eng", "ger"]
 
 
-@requires_ffmpeg
+@requires_mkvmerge
 def test_dry_run_writes_nothing(media, tmp_path: Path, capsys):
     out = tmp_path / "never.mkv"
     rc = main([
@@ -120,4 +120,4 @@ def test_dry_run_writes_nothing(media, tmp_path: Path, capsys):
     ])
     assert rc == 0
     assert not out.exists()
-    assert "ffmpeg" in capsys.readouterr().out
+    assert "mkvmerge" in capsys.readouterr().out

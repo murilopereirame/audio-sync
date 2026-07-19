@@ -9,8 +9,10 @@ Given file **A** and file **B**, you pick which one is the timing
 relative to the reference by cross-correlating the two audio tracks, then
 muxes the tracks you selected from both files into one output, shifting
 **every** track taken from the non-reference file (audio *and* subtitles) by
-the measured amount. FFmpeg does all demuxing/muxing; streams are copied,
-never re-encoded.
+the measured amount. FFmpeg decodes audio for the offset analysis, and
+**mkvmerge** (MKVToolNix) does the final merge with a clean per-track
+`--sync` delay — streams are copied, never re-encoded, and tracks from the
+shifted file come through intact.
 
 It works across different-language dubs: the comparison uses log-compressed
 loudness envelopes, which line up on music, effects and mix dynamics even
@@ -23,12 +25,13 @@ Built for big files (design target: 2–25 GB):
   never decoded.
 - By default only the first 10 minutes are scanned for the offset
   (`--scan-seconds`, `0` = whole file).
-- The final mux is a pure stream copy, so FFmpeg's memory use stays flat.
+- The final mux is a pure stream copy, so memory use stays flat.
 
 ## Requirements
 
 - Python ≥ 3.10 with `numpy`
-- FFmpeg (`ffmpeg` and `ffprobe` on `PATH`)
+- FFmpeg (`ffmpeg` and `ffprobe` on `PATH`) — used for offset analysis
+- MKVToolNix (`mkvmerge` on `PATH`) — used for the final merge
 
 ```sh
 pip install .
@@ -66,7 +69,7 @@ audio-sync sync movie-eng.mkv movie-ger.mkv \
 | `-r, --reference {a,b}` | Which file is the timing reference (default `a`). Its tracks are untouched; the other file's tracks are shifted. |
 | `--ref-track SEL` | Audio track of the reference file used for correlation: index (`0`, `1`, …) or language code (`eng`). Default: first audio. |
 | `--other-track SEL` | Audio track of the other file used for correlation. Default: first audio. |
-| `-o, --output FILE` | Output file name (default `output.mkv`). `.mp4` converts text subtitles to `mov_text` automatically. |
+| `-o, --output FILE` | Output file name (default `output.mkv`). mkvmerge writes Matroska only, so use a `.mkv`/`.mka`/`.mks`/`.webm` extension. |
 | `--keep SPECS` | Comma-separated tracks to include; replaces the default selection. |
 | `--discard SPECS` | Comma-separated tracks to drop from the default selection. |
 | `--offset-ms MS` | Skip analysis and use this shift (positive = delay the other file). |
@@ -74,7 +77,7 @@ audio-sync sync movie-eng.mkv movie-ger.mkv \
 | `--max-offset S` | Constrain the offset search to ±S seconds. |
 | `--hop-ms MS` | Coarse envelope resolution (default 10 ms). |
 | `--no-refine` | Skip the second, 1 ms-resolution pass. |
-| `--dry-run` | Print the analysis and the ffmpeg command without writing anything. |
+| `--dry-run` | Print the analysis and the mkvmerge command without writing anything. |
 
 ### Track specs (`--keep` / `--discard`)
 
@@ -99,9 +102,9 @@ removes from that default; `--keep` replaces it entirely.
    score (a warning is printed when the match looks weak).
 3. A refinement pass re-runs the correlation at 1 ms resolution over a
    ~60 s window centered in the overlap.
-4. The mux applies the shift with `-itsoffset` on the non-reference input
-   (plus `-avoid_negative_ts make_zero`), so all its tracks — audio and
-   subtitles — move together while stream data is copied bit-exact.
+4. mkvmerge applies the shift with a per-track `--sync` on every track taken
+   from the non-reference file, so all its tracks — audio and subtitles —
+   move together while stream data is copied bit-exact.
 
 ## Development
 
@@ -112,4 +115,4 @@ python -m pytest
 
 The integration tests generate small synthetic "two dubs of the same movie"
 files with FFmpeg and verify the detected offset and the alignment of the
-muxed output.
+muxed output. The muxing tests additionally require `mkvmerge`.

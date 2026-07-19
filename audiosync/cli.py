@@ -174,7 +174,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
               f"[{t.selector}] {t.describe():<30} ({shift})")
 
     cmd = build_command(ref.path, other.path, offset, streams, args.output)
-    print(f"\nffmpeg command:\n  {shlex.join(cmd)}\n")
+    print(f"\nmkvmerge command:\n  {shlex.join(cmd)}\n")
     if args.dry_run:
         print("Dry run: not writing the output file.")
         return 0
