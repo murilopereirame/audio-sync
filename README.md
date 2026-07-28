@@ -16,6 +16,12 @@ It works across different-language dubs: the comparison uses log-compressed
 loudness envelopes, which line up on music, effects and mix dynamics even
 when the dialogue differs.
 
+Foreign releases often keep the original audio next to their dub. When both
+files carry a track in the *same* language, that pair is detected and
+correlated automatically — dialogue then lines up too, not just music and
+effects, which makes the match considerably sharper. You can also name the
+correlation track of each file yourself (`--track-a` / `--track-b`).
+
 Built for big files (design target: 2–25 GB):
 
 - Audio is streamed out of FFmpeg and reduced on the fly to a ~100 Hz
@@ -54,18 +60,47 @@ and subtitles from B:
 
 ```sh
 audio-sync sync movie-eng.mkv movie-ger.mkv \
-    --ref-track eng --other-track ger \
     --keep a:v,a:a,a:s,b:a:ger,b:s \
     -o merged.mkv
 ```
+
+### Choosing what gets correlated
+
+The offset is measured between **one audio track of each file**. If the
+German release also carries the original English audio, correlating English
+against English is the most reliable pairing — and it is what happens by
+default: when the two files share an audio language, that pair is picked
+automatically (`audio-sync tracks A B` lists the languages they have in
+common).
+
+Pick the pair explicitly when the automatic choice is not what you want:
+
+```sh
+# same language in both files (here: the original audio each one kept)
+audio-sync sync movie-eng.mkv movie-ger.mkv --sync-track eng -o merged.mkv
+
+# per file: A's English against B's second audio track
+audio-sync sync movie-eng.mkv movie-ger.mkv --track-a eng --track-b 1 -o merged.mkv
+```
+
+`--track-a` / `--track-b` always refer to file A and file B, independently of
+which file is the timing reference. Naming only one side is enough: the other
+file is then matched by that track's language when it has it. A selector is
+either a per-type index (`0`, `1`, …) or a language code (`eng`).
+
+The correlation track only decides *how the offset is measured* — which
+tracks end up in the output is `--keep` / `--discard`, and the shift applies
+to every track taken from the non-reference file.
 
 ### Options (`sync`)
 
 | Option | Meaning |
 | --- | --- |
 | `-r, --reference {a,b}` | Which file is the timing reference (default `a`). Its tracks are untouched; the other file's tracks are shifted. |
-| `--ref-track SEL` | Audio track of the reference file used for correlation: index (`0`, `1`, …) or language code (`eng`). Default: first audio. |
-| `--other-track SEL` | Audio track of the other file used for correlation. Default: first audio. |
+| `--track-a SEL` | Audio track of file A used for correlation: index (`0`, `1`, …) or language code (`eng`). |
+| `--track-b SEL` | Audio track of file B used for correlation. |
+| `--sync-track SEL` | Same selector for both files; shorthand for `--track-a SEL --track-b SEL`. |
+| `--ref-track SEL` / `--other-track SEL` | Deprecated aliases anchored to the reference role rather than the file; still accepted. |
 | `-o, --output FILE` | Output file name (default `output.mkv`). `.mp4` converts text subtitles to `mov_text` automatically. |
 | `--keep SPECS` | Comma-separated tracks to include; replaces the default selection. |
 | `--discard SPECS` | Comma-separated tracks to drop from the default selection. |
@@ -91,6 +126,9 @@ removes from that default; `--keep` replaces it entirely.
 
 ## How the offset is found
 
+0. One audio track per file is chosen for the comparison: the explicit
+   selectors if given, otherwise the first language the two files have in
+   common, otherwise each file's first audio track.
 1. Both correlation tracks are decoded (mono, 8 kHz) through
    `aresample=first_pts=0`, so container-level delays count, and reduced to
    RMS loudness envelopes (10 ms hops).
