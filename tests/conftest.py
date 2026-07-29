@@ -22,8 +22,13 @@ OFFSET_S = 1.7  # file B lags file A by this much
 DUAL_ENG_OFFSET_S = 0.9  # lag of the original-language track in the `media_dual` fixture
 
 _HAVE_FFMPEG = shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is not None
+_HAVE_MKVMERGE = shutil.which("mkvmerge") is not None
 
 requires_ffmpeg = pytest.mark.skipif(not _HAVE_FFMPEG, reason="ffmpeg/ffprobe not installed")
+requires_mkvmerge = pytest.mark.skipif(
+    not (_HAVE_FFMPEG and _HAVE_MKVMERGE),
+    reason="ffmpeg/ffprobe and mkvmerge (MKVToolNix) required",
+)
 
 
 def _shared_background(rng: np.random.Generator, n: int) -> np.ndarray:

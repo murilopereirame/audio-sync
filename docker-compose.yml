@@ -1,0 +1,14 @@
+# Convenience wrapper. Put your media in ./media (or change the mount below),
+# then run e.g.:
+#
+#   docker compose run --rm audio-sync tracks fileA.mkv fileB.mkv
+#   docker compose run --rm audio-sync sync fileA.mkv fileB.mkv -o merged.mkv
+#
+services:
+  audio-sync:
+    build: .
+    image: audio-sync
+    # The container's working dir is /data; mount your media folder there so
+    # you can pass plain relative file names to the CLI.
+    volumes:
+      - ./media:/data

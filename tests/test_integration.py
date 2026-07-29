@@ -8,11 +8,19 @@ import pytest
 from audiosync.analysis import extract_envelope, find_offset
 from audiosync.cli import main
 from audiosync.probe import probe
-from tests.conftest import DUAL_ENG_OFFSET_S, OFFSET_S, requires_ffmpeg
+from tests.conftest import (
+    DUAL_ENG_OFFSET_S,
+    OFFSET_S,
+    requires_ffmpeg,
+    requires_mkvmerge,
+)
 
 
 def _measure(capsys, argv: list[str]) -> tuple[float, str]:
-    """Run a dry-run sync and return the applied offset in seconds plus the output."""
+    """Run a dry-run sync and return the offset that would be applied, plus the output.
+
+    A dry run still builds the mkvmerge command, so mkvmerge has to be present.
+    """
     assert main(["sync", *argv, "--dry-run", "--scan-seconds", "0"]) == 0
     out = capsys.readouterr().out
     m = re.search(r"will be (delayed|advanced) by ([\d.]+) ms", out)
@@ -39,7 +47,7 @@ def test_detects_known_offset(media):
     assert res.peak_ratio > 1.5
 
 
-@requires_ffmpeg
+@requires_mkvmerge
 def test_sync_end_to_end(media, tmp_path: Path):
     out = tmp_path / "synced.mkv"
     rc = main([
@@ -61,7 +69,7 @@ def test_sync_end_to_end(media, tmp_path: Path):
     assert abs(res.offset) <= 0.02
 
 
-@requires_ffmpeg
+@requires_mkvmerge
 def test_reference_b(media, tmp_path: Path):
     out = tmp_path / "synced_refb.mkv"
     rc = main([
@@ -77,7 +85,7 @@ def test_reference_b(media, tmp_path: Path):
     assert abs(find_offset(env_ref, env_other, 0.01).offset) <= 0.02
 
 
-@requires_ffmpeg
+@requires_mkvmerge
 def test_keep_selection(media, tmp_path: Path):
     out = tmp_path / "kept.mkv"
     rc = main([
@@ -92,7 +100,7 @@ def test_keep_selection(media, tmp_path: Path):
     assert info.subtitles[0].language == "ger"
 
 
-@requires_ffmpeg
+@requires_mkvmerge
 def test_discard_selection(media, tmp_path: Path):
     out = tmp_path / "discarded.mkv"
     rc = main([
@@ -108,7 +116,7 @@ def test_discard_selection(media, tmp_path: Path):
     assert info.subtitles[0].language == "eng"
 
 
-@requires_ffmpeg
+@requires_mkvmerge
 def test_language_track_selection(media, tmp_path: Path):
     out = tmp_path / "bylang.mkv"
     rc = main([
@@ -122,7 +130,7 @@ def test_language_track_selection(media, tmp_path: Path):
     assert [t.language for t in info.audio] == ["eng", "ger"]
 
 
-@requires_ffmpeg
+@requires_mkvmerge
 def test_shared_language_track_is_used_automatically(media_dual, capsys):
     # B carries both its dub (a:0 ger) and the original audio (a:1 eng); the eng
     # pair must be picked on its own, which is the offset that gets measured.
@@ -132,7 +140,7 @@ def test_shared_language_track_is_used_automatically(media_dual, capsys):
     assert "[a:1] flac eng" in out
 
 
-@requires_ffmpeg
+@requires_mkvmerge
 def test_sync_track_selects_the_pair_explicitly(media_dual, capsys):
     offset, _ = _measure(
         capsys, [str(media_dual["a"]), str(media_dual["b"]), "--sync-track", "eng"]
@@ -140,7 +148,7 @@ def test_sync_track_selects_the_pair_explicitly(media_dual, capsys):
     assert offset == pytest.approx(-DUAL_ENG_OFFSET_S, abs=0.02)
 
 
-@requires_ffmpeg
+@requires_mkvmerge
 def test_per_file_tracks_override_the_language_match(media_dual, capsys):
     # forcing B's dub track measures the dub's offset instead
     offset, _ = _measure(
@@ -150,7 +158,7 @@ def test_per_file_tracks_override_the_language_match(media_dual, capsys):
     assert offset == pytest.approx(-OFFSET_S, abs=0.02)
 
 
-@requires_ffmpeg
+@requires_mkvmerge
 def test_track_options_are_anchored_to_the_file_not_the_role(media_dual, capsys):
     # --reference b swaps which file is shifted, but --track-b still means file B
     offset, out = _measure(
@@ -162,7 +170,7 @@ def test_track_options_are_anchored_to_the_file_not_the_role(media_dual, capsys)
     assert offset == pytest.approx(OFFSET_S, abs=0.02)
 
 
-@requires_ffmpeg
+@requires_mkvmerge
 def test_one_sided_selector_matches_the_other_file(media_dual, capsys):
     offset, out = _measure(
         capsys, [str(media_dual["a"]), str(media_dual["b"]), "--track-b", "eng"]
@@ -171,7 +179,7 @@ def test_one_sided_selector_matches_the_other_file(media_dual, capsys):
     assert "auto-matched" in out
 
 
-@requires_ffmpeg
+@requires_mkvmerge
 def test_legacy_options_still_work(media_dual, capsys):
     offset, _ = _measure(
         capsys,
@@ -189,7 +197,7 @@ def test_tracks_command_reports_shared_languages(media_dual, capsys):
     assert "--sync-track eng" in out
 
 
-@requires_ffmpeg
+@requires_mkvmerge
 def test_dual_language_sync_end_to_end(media_dual, tmp_path: Path):
     out = tmp_path / "dual.mkv"
     rc = main([
@@ -208,7 +216,7 @@ def test_dual_language_sync_end_to_end(media_dual, tmp_path: Path):
     assert res.offset == pytest.approx(-(OFFSET_S - DUAL_ENG_OFFSET_S), abs=0.03)
 
 
-@requires_ffmpeg
+@requires_mkvmerge
 def test_dry_run_writes_nothing(media, tmp_path: Path, capsys):
     out = tmp_path / "never.mkv"
     rc = main([
@@ -217,4 +225,4 @@ def test_dry_run_writes_nothing(media, tmp_path: Path, capsys):
     ])
     assert rc == 0
     assert not out.exists()
-    assert "ffmpeg" in capsys.readouterr().out
+    assert "mkvmerge" in capsys.readouterr().out
