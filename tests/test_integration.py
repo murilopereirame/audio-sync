@@ -240,6 +240,10 @@ def test_drift_is_measured_and_corrected(media_drift, capsys):
     ]) == 0
     out = capsys.readouterr().out
     assert "Drift detected" in out
+    # Every probe must land, including the ones at the very edges of the file
+    # where the search window runs out of material on one side.
+    assert "no usable match" not in out
+    assert "Probes used: 9/9" in out
 
     # B runs DRIFT_RATIO times fast, so its timestamps must be multiplied by it
     syncs = re.findall(r"--sync (\d+):(-?\d+),([\d.]+)/([\d.]+)", out)

@@ -202,6 +202,8 @@ class _Probe:
     sample_rate: int
     window_s: float
     hop_ms: float
+    ref_duration: float | None = None
+    other_duration: float | None = None
 
     def measure(
         self, start: float, radius: float, model: DriftModel
@@ -214,12 +216,27 @@ class _Probe:
         """
         hop_s = self.hop_ms / 1000.0
         factor = model.factor.value
-        src_start = model.source_time(start) - radius
         src_window = self.window_s / factor + 2 * radius
-        if src_start < 0:
-            src_window += src_start
-            src_start = 0.0
-        if src_window < self.window_s / 2:
+
+        # Near either end of a file a window runs out of material.  Slide the
+        # whole probe instead of truncating it: a truncated search window can
+        # no longer reach the aligned position -- there is nothing before a
+        # file's first second to correlate against -- and the probe fails for
+        # geometric reasons rather than musical ones.
+        if self.ref_duration:
+            start = min(start, self.ref_duration - self.window_s)
+        src_start = model.source_time(start) - radius
+        short_at_start = max(0.0, -src_start)
+        short_at_end = (
+            max(0.0, src_start + src_window - self.other_duration)
+            if self.other_duration else 0.0
+        )
+        if short_at_start > 0 and short_at_end > 0:
+            return None  # the file is shorter than one probe plus its search
+        slide = short_at_start - short_at_end
+        src_start += slide
+        start += slide * factor
+        if start < 0 or (self.ref_duration and start + self.window_s > self.ref_duration):
             return None
 
         try:
@@ -258,8 +275,15 @@ class _Probe:
         # gives the correction to the model at this point in the file.
         correction = (start - other_t0) + res.offset
         offset = model.offset_at(start + self.window_s / 2.0) + correction
-        edge = 0.9 * radius
-        if abs(correction) > edge:  # peak sat on the edge of the search: not a match
+        # A peak sitting on the edge of the search means the real match is
+        # probably outside it.  The window is not always centred on the
+        # prediction -- near the start of a file there is nothing to decode
+        # before t=0 -- so the edges are derived from the geometry rather than
+        # assumed to be +-radius.
+        hi_c = start - other_t0
+        lo_c = hi_c - span
+        margin = 0.1 * (hi_c - lo_c)
+        if not lo_c + margin <= correction <= hi_c - margin:
             return None
         if res.peak_ratio < 1.05:
             return None
@@ -564,6 +588,7 @@ def analyze_drift(
         ref_path=ref_path, ref_track=ref_track,
         other_path=other_path, other_track=other_track,
         sample_rate=sample_rate, window_s=window_s, hop_ms=hop_ms,
+        ref_duration=ref_duration, other_duration=other_duration,
     )
     samples, tracked = measure_profile(
         probe, starts, seed, min(seed_time, hi),
@@ -584,6 +609,7 @@ def analyze_drift(
         ref_path=ref_path, ref_track=ref_track,
         other_path=other_path, other_track=other_track,
         sample_rate=sample_rate, window_s=min(window_s, 20.0), hop_ms=1.0,
+        ref_duration=ref_duration, other_duration=other_duration,
     )
     refined = [s for s in (fine.measure(t, 3.0, model) for t in starts) if s is not None]
     fine_model = fit_drift(refined) if len(refined) >= 3 else None
