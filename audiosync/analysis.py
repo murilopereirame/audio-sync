@@ -46,8 +46,11 @@ def extract_envelope(
         "-ac", "1",
         # first_pts=0 materializes container-level delays (e.g. an mkv audio
         # track whose timestamps start late) as actual leading silence, and
-        # async fills timestamp gaps, so the envelope reflects real timing.
-        "-af", f"aresample={sample_rate}:async=1000:first_pts=0",
+        # hard compensation fills timestamp gaps with silence instead of
+        # stretching the audio to hide them, so the envelope reflects the
+        # track's real timeline -- including a track that was retimed with a
+        # drift factor, whose packets no longer sit back to back.
+        "-af", f"aresample={sample_rate}:async=1:min_hard_comp=0.01:first_pts=0",
         "-f", "s16le",
         "-",
     ]
@@ -104,11 +107,19 @@ def find_offset(
     env_other: np.ndarray,
     hop_s: float,
     max_lag_s: float | None = None,
+    lag_bounds: tuple[float, float] | None = None,
+    guard_s: float = 2.0,
 ) -> OffsetResult:
     """Cross-correlate two envelopes (FFT-based) and locate the best alignment.
 
     Returns the time in seconds by which the *other* stream must be delayed
     (positive) or advanced (negative) to match the reference.
+
+    The search can be restricted either symmetrically (``max_lag_s``) or to an
+    arbitrary window (``lag_bounds``, used by the drift probes: their "other"
+    envelope is deliberately longer than the reference one, so only negative
+    lags keep the two fully overlapped).  ``guard_s`` is how far from the peak
+    the runner-up used for ``peak_ratio`` has to sit.
     """
     a = _normalize(env_ref)
     b = _normalize(env_other)
@@ -122,9 +133,12 @@ def find_offset(
     values = np.concatenate([neg, pos])
     lags = np.concatenate([np.arange(-(len(b) - 1), 0), np.arange(0, len(a))])
 
-    if max_lag_s is not None:
-        max_lag = int(round(max_lag_s / hop_s))
-        mask = np.abs(lags) <= max_lag
+    if lag_bounds is None and max_lag_s is not None:
+        lag_bounds = (-max_lag_s, max_lag_s)
+    if lag_bounds is not None:
+        lo = int(np.floor(lag_bounds[0] / hop_s))
+        hi = int(np.ceil(lag_bounds[1] / hop_s))
+        mask = (lags >= lo) & (lags <= hi)
         if not mask.any():
             raise AnalysisError("max offset window too small for the given hop size")
         values = values[mask]
@@ -134,8 +148,8 @@ def find_offset(
     peak = values[best]
     lag = int(lags[best])
 
-    # Peak sharpness: compare against the best correlation more than 2 s away.
-    guard = int(round(2.0 / hop_s))
+    # Peak sharpness: compare against the best correlation further than guard_s away.
+    guard = max(1, int(round(guard_s / hop_s)))
     away = np.abs(lags - lag) > guard
     runner_up = float(values[away].max()) if away.any() else 0.0
     peak_ratio = float(peak / runner_up) if runner_up > 0 else float("inf")

@@ -11,6 +11,7 @@ from __future__ import annotations
 import shutil
 import subprocess
 import wave
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
@@ -20,6 +21,21 @@ SR = 8000
 DUR_S = 25.0
 OFFSET_S = 1.7  # file B lags file A by this much
 DUAL_ENG_OFFSET_S = 0.9  # lag of the original-language track in the `media_dual` fixture
+
+# `media_drift` fixture: file B runs 1 % fast and starts 1.5 s into the content,
+# so it is roughly in sync at the beginning and ~3 s out by the end.
+DRIFT_DUR_S = 300.0
+DRIFT_RATIO = 1.01  # reference seconds per second of file B
+DRIFT_DELAY_S = 1.5  # content of B at t=0 is the content of A at this time
+
+# `media_fps` fixture: 25 fps reference vs a 24000/1001 fps file B, i.e. the
+# same frames at a different rate, so B runs 4.27 % long.
+FPS_RATIO = Fraction(24000, 1001) / Fraction(25)
+
+# `media_edit` fixture: B carries an extra scene, so its offset steps rather
+# than slopes -- a different problem that must not be "fixed" with a stretch.
+EDIT_AT_S = 150.0
+EDIT_EXTRA_S = 4.0
 
 _HAVE_FFMPEG = shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is not None
 _HAVE_MKVMERGE = shutil.which("mkvmerge") is not None
@@ -65,11 +81,18 @@ def _write_srt(path: Path, label: str) -> None:
     )
 
 
-def _mux(video_out: Path, audio: list[tuple[Path, str]], srt: Path, sub_lang: str) -> None:
+def _mux(
+    video_out: Path,
+    audio: list[tuple[Path, str]],
+    srt: Path,
+    sub_lang: str,
+    duration: float = DUR_S,
+    fps: str = "10",
+) -> None:
     """Mux a dummy video, one or more audio tracks (wav, language) and one subtitle track."""
     cmd = [
         "ffmpeg", "-nostdin", "-v", "error", "-y",
-        "-f", "lavfi", "-i", f"testsrc2=duration={DUR_S}:size=160x120:rate=10",
+        "-f", "lavfi", "-i", f"testsrc2=duration={duration}:size=160x120:rate={fps}",
     ]
     for wav, _ in audio:
         cmd += ["-i", str(wav)]
@@ -120,6 +143,115 @@ def media(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
     _mux(file_a, [(wav_a, "eng")], srt_a, "eng")
     _mux(file_b, [(wav_b, "ger")], srt_b, "ger")
     return {"a": file_a, "b": file_b, "root": root}
+
+
+def _long_pair(
+    root: Path,
+    ratio: float,
+    delay: float,
+    name: str,
+    fps: tuple[str, str] = ("10", "10"),
+) -> dict[str, Path]:
+    """A pair of long files where B's content follows B(t) = A(ratio * t + delay).
+
+    ``ratio`` 1.0 is the ordinary case (a constant offset); anything else makes
+    the two files slide apart as they play.
+    """
+    n = int(DRIFT_DUR_S * SR)
+    rng = np.random.default_rng(7)
+    shared = _shared_background(rng, n)
+    audio_a = shared + 0.08 * np.sin(2 * np.pi * 440 * np.arange(n) / SR)
+
+    n_b = int((DRIFT_DUR_S - delay) / ratio * SR)
+    src = (ratio * np.arange(n_b) / SR + delay) * SR
+    audio_b = np.interp(src, np.arange(n), shared)
+    audio_b += 0.08 * np.sin(2 * np.pi * 660 * np.arange(n_b) / SR)  # a different "dub"
+
+    wav_a, wav_b = root / "a.wav", root / "b.wav"
+    _write_wav(wav_a, audio_a)
+    _write_wav(wav_b, audio_b)
+    srt_a, srt_b = root / "a.srt", root / "b.srt"
+    _write_srt(srt_a, "english")
+    _write_srt(srt_b, "german")
+
+    file_a, file_b = root / f"{name}A.mkv", root / f"{name}B.mkv"
+    _mux(file_a, [(wav_a, "eng")], srt_a, "eng", duration=DRIFT_DUR_S, fps=fps[0])
+    _mux(file_b, [(wav_b, "ger")], srt_b, "ger", duration=n_b / SR, fps=fps[1])
+    return {"a": file_a, "b": file_b, "root": root}
+
+
+@pytest.fixture(scope="session")
+def media_drift(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
+    """Two releases of the same content that run at different speeds.
+
+    File B carries the same audio as file A, but resampled: one second of B is
+    DRIFT_RATIO seconds of A, and B starts DRIFT_DELAY_S into the content.  A
+    single delay can therefore line up the start or the end of B, never both.
+    """
+    if not _HAVE_FFMPEG:
+        pytest.skip("ffmpeg/ffprobe not installed")
+    return _long_pair(
+        tmp_path_factory.mktemp("media_drift"), DRIFT_RATIO, DRIFT_DELAY_S, "drift"
+    )
+
+
+@pytest.fixture(scope="session")
+def media_steady(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
+    """Same length as `media_drift`, but B is only shifted -- no speed difference."""
+    if not _HAVE_FFMPEG:
+        pytest.skip("ffmpeg/ffprobe not installed")
+    return _long_pair(
+        tmp_path_factory.mktemp("media_steady"), 1.0, DRIFT_DELAY_S, "steady"
+    )
+
+
+@pytest.fixture(scope="session")
+def media_edit(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
+    """Same speed, but file B has EDIT_EXTRA_S of extra content spliced in halfway.
+
+    The offset therefore *steps* instead of sloping: everything after the
+    splice is shifted at once.  A speed correction must not be invented here.
+    """
+    if not _HAVE_FFMPEG:
+        pytest.skip("ffmpeg/ffprobe not installed")
+    root = tmp_path_factory.mktemp("media_edit")
+    n = int(DRIFT_DUR_S * SR)
+    rng = np.random.default_rng(7)
+    shared = _shared_background(rng, n)
+    audio_a = shared + 0.08 * np.sin(2 * np.pi * 440 * np.arange(n) / SR)
+
+    cut = int(EDIT_AT_S * SR)
+    extra = rng.standard_normal(int(EDIT_EXTRA_S * SR)) * 0.2  # an inserted scene
+    lead = np.zeros(int(DRIFT_DELAY_S * SR))
+    audio_b = np.concatenate([lead, shared[:cut], extra, shared[cut:]])
+    audio_b += 0.08 * np.sin(2 * np.pi * 660 * np.arange(len(audio_b)) / SR)
+
+    wav_a, wav_b = root / "a.wav", root / "b.wav"
+    _write_wav(wav_a, audio_a)
+    _write_wav(wav_b, audio_b)
+    srt_a, srt_b = root / "a.srt", root / "b.srt"
+    _write_srt(srt_a, "english")
+    _write_srt(srt_b, "german")
+
+    file_a, file_b = root / "editA.mkv", root / "editB.mkv"
+    _mux(file_a, [(wav_a, "eng")], srt_a, "eng", duration=DRIFT_DUR_S)
+    _mux(file_b, [(wav_b, "ger")], srt_b, "ger", duration=len(audio_b) / SR)
+    return {"a": file_a, "b": file_b, "root": root}
+
+
+@pytest.fixture(scope="session")
+def media_fps(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
+    """A frame rate divergence: 25 fps against 24000/1001 fps, audio sped up to match.
+
+    This is the PAL/NTSC case -- the same frames shown at different rates, so
+    file B's whole runtime (audio included) is FPS_RATIO times the reference's.
+    """
+    if not _HAVE_FFMPEG:
+        pytest.skip("ffmpeg/ffprobe not installed")
+    return _long_pair(
+        tmp_path_factory.mktemp("media_fps"), float(FPS_RATIO), DRIFT_DELAY_S, "fps",
+        fps=("25", "24000/1001"),
+    )
 
 
 @pytest.fixture(scope="session")

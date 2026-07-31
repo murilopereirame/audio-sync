@@ -14,6 +14,12 @@ the measured amount. FFmpeg decodes audio for the offset analysis, and
 `--sync` delay — streams are copied, never re-encoded, and tracks from the
 shifted file come through intact.
 
+The offset is not assumed to be constant. Releases that run at slightly
+different speeds start in sync and slide apart as they play, so the offset is
+measured at points spread over the **whole runtime** and corrected with a
+timestamp stretch that holds from the first minute to the last — see
+[Drift](#drift-tracks-that-slowly-run-away) below.
+
 It works across different-language dubs: the comparison uses log-compressed
 loudness envelopes, which line up on music, effects and mix dynamics even
 when the dialogue differs.
@@ -29,8 +35,9 @@ Built for big files (design target: 2–25 GB):
 - Audio is streamed out of FFmpeg and reduced on the fly to a ~100 Hz
   envelope — a 3-hour movie collapses to a few MB of floats; the video is
   never decoded.
-- By default only the first 10 minutes are scanned for the offset
-  (`--scan-seconds`, `0` = whole file).
+- By default only the first 10 minutes are scanned for the coarse offset
+  (`--scan-seconds`, `0` = whole file); the drift probes then decode nine
+  30-second windows spread over the runtime, not the whole file.
 - The final mux is a pure stream copy, so memory use stays flat.
 
 ## Requirements
@@ -123,6 +130,80 @@ The correlation track only decides *how the offset is measured* — which
 tracks end up in the output is `--keep` / `--discard`, and the shift applies
 to every track taken from the non-reference file.
 
+### Drift: tracks that slowly run away
+
+If a track is fine at the start of the movie and progressively further off
+later, the two files do not share a constant offset — they run at slightly
+different **speeds**, and the error grows the longer they play. No single
+delay can fix that: line up the opening and the ending is wrong, line up the
+ending and the opening is wrong. Usual causes:
+
+| Cause | Speed difference | Error after 2 h |
+| --- | --- | --- |
+| PAL speed-up (24 fps film released at 25 fps) | 4.17 % (`25/24`) | 5 minutes |
+| 25 fps vs 23.976 fps | 4.27 % (`1001/960`) | 5 minutes |
+| NTSC pulldown, 24 vs 23.976 fps | 0.1 % (`1001/1000`) | 7 seconds |
+| Audio resampled/re-encoded with a sloppy clock | a few ppm | 1–2 seconds |
+
+This is measured, not guessed. `sync` probes the offset at nine points
+spread across the whole file (`--drift-probes`), fits `offset(t) = offset0 +
+rate · t` to the measurements with an outlier-tolerant fit, and prints what
+it found:
+
+```
+Tracking the offset across the file (9 probes x 30 s)...
+  0:00:16   offset    +720.0 ms   (peak ratio 2.60)
+  0:01:23   offset   -2052.6 ms   (peak ratio 3.76)
+  ...
+  0:04:45   offset  -10602.0 ms   (peak ratio 7.26)
+Probes used: 8/9; residuals 2 ms rms, 4 ms max
+Drift detected: -2.563 s per minute (-42708 ppm) — file B plays 4.096% too slow.
+  speed ratio 960/1001, 23.976 -> 25 fps; its timestamps get multiplied by it,
+  so the correction holds for the whole runtime.
+```
+
+The correction is one `mkvmerge --sync TID:d,o/p` per track, which retimes it
+as `t_out = t_src × o/p + d`. Audio and subtitles from the shifted file get
+the same treatment, and the stream data is still copied bit-exact — no
+re-encoding, no quality loss.
+
+When the measured rate matches a standard ratio (`25/24`, `1001/1000`,
+`1001/960`, …) it is **snapped** to that exact fraction, so the correction is
+right for the whole runtime instead of only for the sampled part.
+
+**Different frame rates.** When the two files' video streams have different
+frame rates, that ratio (`fps_other / fps_ref`) is offered to the fit as a
+candidate and reported up front — `audio-sync tracks A B` points it out too.
+It is only a hypothesis: files often differ in frame rate while their audio
+still runs at the same speed, so it is used only if the measurements back it
+up. To apply it without measuring anything, use `--speed-ratio fps`.
+
+Nothing is stretched unless the drift is real: below 50 ms across the whole
+file the tool reports "no significant drift" and applies a plain delay.
+
+```sh
+# normal use: drift is measured and corrected automatically
+audio-sync sync movie-eng.mkv movie-ger.mkv -o merged.mkv
+
+# measure only, apply nothing
+audio-sync sync movie-eng.mkv movie-ger.mkv --dry-run -o merged.mkv
+
+# you already know it is a PAL speed-up, and the start offset
+audio-sync sync film.mkv pal-dub.mkv --speed-ratio 25/24 --offset-ms -120 -o merged.mkv
+
+# take the ratio from the two files' frame rates
+audio-sync sync film.mkv other.mkv --speed-ratio fps -o merged.mkv
+
+# skip the extra probing (faster; assumes a constant offset)
+audio-sync sync movie-eng.mkv movie-ger.mkv --drift off -o merged.mkv
+```
+
+If the measured offsets do not fall on a straight line, the tool says so: the
+two releases probably differ by an **edit** — an extra scene, an ad break, a
+different intro — which shifts everything after it by a fixed amount. The
+linear correction still removes the trend, and the per-probe table shows
+where the jump is so you can cut the file there if you want to fix it fully.
+
 ### Options (`sync`)
 
 | Option | Meaning |
@@ -135,11 +216,16 @@ to every track taken from the non-reference file.
 | `-o, --output FILE` | Output file name (default `output.mkv`). mkvmerge writes Matroska only, so use a `.mkv`/`.mka`/`.mks`/`.webm` extension. |
 | `--keep SPECS` | Comma-separated tracks to include; replaces the default selection. |
 | `--discard SPECS` | Comma-separated tracks to drop from the default selection. |
-| `--offset-ms MS` | Skip analysis and use this shift (positive = delay the other file). |
-| `--scan-seconds S` | How much audio to analyze (default 600; `0` = whole file). |
+| `--offset-ms MS` | Skip analysis and use this shift (positive = delay the other file). With `--speed-ratio`, this is the offset at the *start* of the file. |
+| `--drift {auto,off}` | Measure the offset across the whole file and correct a progressive drift (default `auto`). `off` measures one offset only. |
+| `--speed-ratio R` | Skip the drift analysis and stretch the other file's timestamps by `R` — `25/24`, `1001/1000`, `1.0427`, or `fps` to derive it from the two files' frame rates. |
+| `--drift-probes N` | How many points across the file are measured (default 9). |
+| `--drift-window S` | Length of each probe in seconds (default 30). |
+| `--max-drift PCT` | Largest speed difference the search considers, in percent (default 6, covering the 4.17 % PAL speed-up). |
+| `--scan-seconds S` | How much audio to analyze for the first, coarse offset (default 600; `0` = whole file). |
 | `--max-offset S` | Constrain the offset search to ±S seconds. |
 | `--hop-ms MS` | Coarse envelope resolution (default 10 ms). |
-| `--no-refine` | Skip the second, 1 ms-resolution pass. |
+| `--no-refine` | Skip the second, 1 ms-resolution pass (only used when drift analysis is off or impossible). |
 | `--dry-run` | Print the analysis and the mkvmerge command without writing anything. |
 
 ### Track specs (`--keep` / `--discard`)
@@ -166,11 +252,21 @@ removes from that default; `--keep` replaces it entirely.
 2. The envelopes are log-compressed, normalized, and FFT-cross-correlated;
    the peak gives the coarse offset, and the peak's sharpness a confidence
    score (a warning is printed when the match looks weak).
-3. A refinement pass re-runs the correlation at 1 ms resolution over a
-   ~60 s window centered in the overlap.
-4. mkvmerge applies the shift with a per-track `--sync` on every track taken
-   from the non-reference file, so all its tracks — audio and subtitles —
-   move together while stream data is copied bit-exact.
+3. That offset is only a seed. Short windows spread over the whole file are
+   then correlated one by one, from the beginning to the end, each searched
+   around the prediction of the model fitted to everything measured so far —
+   so an offset that keeps growing is followed instead of lost, however large
+   it gets. Once a speed ratio is known, each window's envelope is time-scaled
+   by it before correlating, which un-smears the peak, and every probe is
+   re-measured at 1 ms resolution.
+4. A robust (Theil–Sen, then trimmed least-squares) fit through those
+   measurements gives `offset(t) = offset0 + rate · t`, ignoring probes that
+   locked onto the wrong peak. A rate matching a standard speed ratio is
+   snapped to the exact fraction.
+5. mkvmerge applies the result with a per-track `--sync TID:d,o/p` on every
+   track taken from the non-reference file, so all its tracks — audio and
+   subtitles — follow the same correction while stream data is copied
+   bit-exact.
 
 ## Development
 
@@ -181,4 +277,7 @@ python -m pytest
 
 The integration tests generate small synthetic "two dubs of the same movie"
 files with FFmpeg and verify the detected offset and the alignment of the
-muxed output. The muxing tests additionally require `mkvmerge`.
+muxed output. That includes drifting pairs — one file resampled to run 1 %
+fast, and a 25 fps vs 23.976 fps pair — where the output is checked for
+alignment at the start, the middle *and* the end. The muxing tests
+additionally require `mkvmerge`.

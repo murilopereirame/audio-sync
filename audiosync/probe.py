@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 from dataclasses import dataclass, field
+from fractions import Fraction
 
 # ffprobe codec_type -> ffmpeg stream specifier letter
 _TYPE_LETTER = {
@@ -30,6 +31,7 @@ class Track:
     title: str = ""
     channels: int | None = None
     sample_rate: int | None = None
+    frame_rate: Fraction | None = None  # video only, exact (e.g. 24000/1001)
 
     @property
     def selector(self) -> str:
@@ -41,6 +43,8 @@ class Track:
             bits.append(self.language)
         if self.channels:
             bits.append(f"{self.channels}ch")
+        if self.frame_rate:
+            bits.append(f"{float(self.frame_rate):g}fps")
         if self.title:
             bits.append(repr(self.title))
         return " ".join(bits)
@@ -66,6 +70,14 @@ class MediaInfo:
     @property
     def subtitles(self) -> list[Track]:
         return self.of_type("s")
+
+    @property
+    def frame_rate(self) -> Fraction | None:
+        """Frame rate of the first video track, when there is one."""
+        for track in self.video:
+            if track.frame_rate:
+                return track.frame_rate
+        return None
 
 
 def probe(path: str) -> MediaInfo:
@@ -96,6 +108,20 @@ def probe(path: str) -> MediaInfo:
             pass
 
     per_type_counts: dict[str, int] = {}
+
+    def _frame_rate(stream: dict) -> Fraction | None:
+        # avg_frame_rate is the honest one for VFR/telecined content; fall back
+        # to the nominal rate when ffprobe leaves it at 0/0.
+        for key in ("avg_frame_rate", "r_frame_rate"):
+            text = stream.get(key) or ""
+            try:
+                value = Fraction(text)
+            except (ValueError, ZeroDivisionError):
+                continue
+            if value > 0:
+                return value
+        return None
+
     for stream in data.get("streams", []):
         letter = _TYPE_LETTER.get(stream.get("codec_type", ""), "d")
         type_index = per_type_counts.get(letter, 0)
@@ -110,6 +136,7 @@ def probe(path: str) -> MediaInfo:
             title=tags.get("title", ""),
             channels=stream.get("channels"),
             sample_rate=int(stream["sample_rate"]) if stream.get("sample_rate") else None,
+            frame_rate=_frame_rate(stream) if letter == "v" else None,
         )
         info.tracks.append(track)
     return info

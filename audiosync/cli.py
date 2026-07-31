@@ -6,10 +6,12 @@ import argparse
 import shlex
 import sys
 from dataclasses import dataclass
+from fractions import Fraction
 
 from . import __version__
 from .analysis import AnalysisError, extract_envelope, find_offset, refine_offset
-from .mux import MuxError, OutputStream, build_command, run
+from .drift import DriftModel, Ratio, analyze_drift, frame_rate_ratio, hms
+from .mux import MuxError, OutputStream, Shift, build_command, run
 from .probe import MediaInfo, ProbeError, Track, probe, resolve_audio_track
 
 _TYPE_NAMES = {"v": "video", "a": "audio", "s": "subtitle", "t": "attachment", "d": "data"}
@@ -38,6 +40,14 @@ def cmd_tracks(args: argparse.Namespace) -> int:
             print(f"\nAudio languages present in both files: {langs}")
             print(f"  sync ... --sync-track {shared[0]}  correlates those two tracks "
                   "(same language on both sides gives the most reliable offset)")
+        candidate = frame_rate_ratio(infos[0].frame_rate, infos[1].frame_rate)
+        if candidate:
+            ratio, _ = candidate
+            print(f"\nThe files have different frame rates "
+                  f"({float(infos[0].frame_rate):g} vs {float(infos[1].frame_rate):g} fps). "
+                  "If their audio was sped up to match, the tracks will slide apart as "
+                  f"they play; `sync` measures that and corrects it "
+                  f"(expected ratio {ratio.numerator}/{ratio.denominator}).")
     return 0
 
 
@@ -212,6 +222,210 @@ def _correlation_selectors(args: argparse.Namespace, ref_key: str) -> dict[str, 
 
 
 # ---------------------------------------------------------------------------
+# Offset and drift measurement
+
+
+def _fps_candidate(ref: MediaInfo, other: MediaInfo) -> tuple[Fraction, str] | None:
+    """The speed ratio the two files' frame rates imply, when they differ."""
+    return frame_rate_ratio(ref.frame_rate, other.frame_rate)
+
+
+def _report_frame_rates(ref: MediaInfo, other: MediaInfo, other_key: str) -> None:
+    candidate = _fps_candidate(ref, other)
+    if candidate is None:
+        return
+    ratio, _ = candidate
+    fast_slow = "fast" if float(ratio) > 1.0 else "slow"
+    print(f"Frame rates differ: reference {float(ref.frame_rate):g} fps vs "
+          f"{float(other.frame_rate):g} fps in file {other_key.upper()} — if the two "
+          "releases are the same frames at different speeds, file "
+          f"{other_key.upper()} runs {abs(float(ratio) - 1) * 100:.3f}% too {fast_slow} "
+          f"and needs the ratio {ratio.numerator}/{ratio.denominator}. The measurement "
+          "below decides whether its audio was really sped up to match.")
+
+
+def _parse_ratio(text: str, ref: MediaInfo, other: MediaInfo) -> Ratio:
+    """Parse a manual speed ratio: '25/24', '1.0427', '1001/1000' or 'fps'."""
+    if text.strip().lower() == "fps":
+        candidate = _fps_candidate(ref, other)
+        if candidate is None:
+            raise SystemExit(
+                "error: --speed-ratio fps needs a video track with a frame rate in "
+                "both files, and the two rates have to differ"
+            )
+        ratio, name = candidate
+        return Ratio.from_fraction(ratio, name)
+    try:
+        num, _, den = text.partition("/")
+        ratio = Ratio(float(num), float(den) if den else 1.0)
+        value = ratio.value
+    except (ValueError, ZeroDivisionError):
+        raise SystemExit(f"error: bad --speed-ratio {text!r}; expected e.g. '25/24' or '1.0427'")
+    if not 0.5 <= value <= 2.0:
+        raise SystemExit(
+            f"error: --speed-ratio {text!r} = {value:.4f} is outside the plausible range "
+            "(0.5 .. 2.0)"
+        )
+    return ratio
+
+
+def _coarse_offset(
+    args: argparse.Namespace, ref: MediaInfo, other: MediaInfo,
+    ref_track: Track, other_track: Track,
+) -> float:
+    """First, whole-window correlation: where the two files sit on average."""
+    scan = args.scan_seconds if args.scan_seconds > 0 else None
+    scan_note = f"first {scan:.0f} s" if scan else "entire file"
+    print(f"Analyzing loudness envelopes ({scan_note}, {args.hop_ms:g} ms resolution)...")
+    env_ref = extract_envelope(
+        ref.path, ref_track.type_index, args.sample_rate, args.hop_ms, duration=scan
+    )
+    env_other = extract_envelope(
+        other.path, other_track.type_index, args.sample_rate, args.hop_ms, duration=scan
+    )
+    result = find_offset(env_ref, env_other, args.hop_ms / 1000.0, max_lag_s=args.max_offset)
+    print(f"Coarse offset: {result.offset * 1000:+.1f} ms "
+          f"(score {result.score:.2f}, peak ratio {result.peak_ratio:.2f})")
+    if result.score < 0.25 or result.peak_ratio < 1.2:
+        print("warning: correlation peak is weak; the detected offset may be wrong. "
+              "Consider a longer --scan-seconds, different tracks, or --offset-ms.",
+              file=sys.stderr)
+        if args.drift != "off":
+            print("note: a weak peak here is expected when the two files run at "
+                  "different speeds — the offset moves inside the scanned window and "
+                  "smears the correlation. The drift analysis re-measures it in short "
+                  "windows, which is not affected.", file=sys.stderr)
+        unused = [
+            lang for lang in shared_audio_languages(ref, other)
+            if lang != _language_of(ref_track) or lang != _language_of(other_track)
+        ]
+        if unused:
+            print(f"hint: both files carry {unused[0]!r} audio; "
+                  f"--sync-track {unused[0]} correlates that pair, which usually "
+                  "matches much more sharply.", file=sys.stderr)
+    return result.offset
+
+
+def _report_drift(analysis, other_key: str) -> None:
+    model = analysis.model
+    used = sum(1 for s in analysis.samples if s.used)
+    lo, hi = analysis.span
+    print(f"Probes used: {used}/{len(analysis.samples)}; "
+          f"residuals {analysis.residual_rms * 1000:.0f} ms rms, "
+          f"{analysis.residual_max * 1000:.0f} ms max")
+
+    if not analysis.significant and analysis.drift_dominates:
+        print(f"No significant drift: the offset moves only "
+              f"{analysis.drift_total * 1000:+.0f} ms across the file, so a single "
+              "delay keeps it in sync throughout.")
+        return
+    if not analysis.significant:
+        print(f"The offset changes across the file (spread "
+              f"{analysis.constant_residual_max * 2000:.0f} ms) but not along a "
+              "straight line, so this is not a speed difference: the two releases "
+              "most likely differ by an edit — an extra scene, an ad break, a "
+              "different intro — which shifts everything after it at once.")
+        print(f"  Applying the best single delay ({analysis.constant_offset * 1000:+.0f} "
+              "ms) instead; stretching the timeline here would only smear both sides. "
+              "The per-probe offsets above show where the jump is, if you want to cut "
+              "the file there.")
+        return
+
+    ratio = model.factor
+    named = f", {ratio.name}" if ratio.name else ""
+    fast_slow = "fast" if ratio.value > 1.0 else "slow"
+    print(f"Drift detected: {model.describe_rate()} — file {other_key.upper()} plays "
+          f"{abs(ratio.value - 1.0) * 100:.3f}% too {fast_slow}.")
+    print(f"  speed ratio {ratio.format()}{named}; its timestamps get multiplied by it, "
+          "so the correction holds for the whole runtime.")
+    print(f"  offset at {hms(lo)}: {model.offset_at(lo) * 1000:+.0f} ms   ->   "
+          f"at {hms(hi)}: {model.offset_at(hi) * 1000:+.0f} ms")
+    if not analysis.linear:
+        print("warning: the measured offsets do not follow one straight line "
+              f"(worst probe is {analysis.residual_max * 1000:.0f} ms off it). The two "
+              "releases probably differ by an edit — an extra scene, an ad break, a "
+              "different intro — which shifts everything after it by a fixed amount. "
+              "The linear correction below still removes the trend, but not the jump; "
+              "the per-probe offsets above show where it happens.", file=sys.stderr)
+
+
+def _determine_model(
+    args: argparse.Namespace, ref: MediaInfo, other: MediaInfo,
+    ref_track: Track, other_track: Track, other_key: str,
+) -> DriftModel:
+    """Work out how the non-reference file has to be retimed."""
+    _report_frame_rates(ref, other, other_key)
+    if args.offset_ms is not None:
+        offset = args.offset_ms / 1000.0
+        print(f"Using manual offset: {args.offset_ms:+.1f} ms")
+        if args.speed_ratio is None:
+            print("  (manual offset skips the analysis entirely; add --speed-ratio to "
+                  "also correct a speed difference)")
+            return DriftModel.constant(offset)
+        ratio = _parse_ratio(args.speed_ratio, ref, other)
+        print(f"Using manual speed ratio: {ratio.format()} "
+              f"({(ratio.value - 1.0) * 100:+.3f}%)")
+        return DriftModel.from_ratio(ratio, offset)
+
+    offset = _coarse_offset(args, ref, other, ref_track, other_track)
+
+    if args.speed_ratio is not None:
+        ratio = _parse_ratio(args.speed_ratio, ref, other)
+        print(f"Using manual speed ratio: {ratio.format()} "
+              f"({(ratio.value - 1.0) * 100:+.3f}%)")
+        return DriftModel.from_ratio(ratio, offset)
+
+    shortest = min(ref.duration or 0.0, other.duration or 0.0)
+    too_short = shortest < max(90.0, args.drift_window * 3)
+    if args.drift != "off" and too_short:
+        print("Files are too short for a drift analysis "
+              f"(need at least {max(90.0, args.drift_window * 3):.0f} s); "
+              "measuring a single offset.")
+    elif args.drift != "off":
+        scan = args.scan_seconds if args.scan_seconds > 0 else (ref.duration or 600.0)
+        fps_candidate = _fps_candidate(ref, other)
+        print(f"\nTracking the offset across the file "
+              f"({args.drift_probes} probes x {args.drift_window:g} s)...")
+        analysis = analyze_drift(
+            ref.path, ref_track.type_index,
+            other.path, other_track.type_index,
+            coarse_offset=offset,
+            ref_duration=ref.duration, other_duration=other.duration,
+            seed_time=scan / 2.0,
+            probes=args.drift_probes,
+            window_s=args.drift_window,
+            hop_ms=args.hop_ms,
+            sample_rate=args.sample_rate,
+            max_drift_rate=args.max_drift / 100.0,
+            candidate_ratios=(fps_candidate,) if fps_candidate else (),
+            progress=print,
+        )
+        if analysis is not None:
+            _report_drift(analysis, other_key)
+            if analysis.significant:
+                return analysis.model
+            # Measured across the whole file, the probes give a better constant
+            # than a single window's peak — no need to refine it.
+            return DriftModel.constant(analysis.constant_offset)
+        print("Drift analysis could not be completed (file too short, or too few "
+              "probes matched); falling back to a single constant offset.", file=sys.stderr)
+
+    if not args.no_refine:
+        refined = refine_offset(
+            ref.path, ref_track.type_index,
+            other.path, other_track.type_index,
+            offset, ref.duration, other.duration,
+            sample_rate=args.sample_rate,
+        )
+        if refined is not None:
+            print(f"Refined offset: {refined * 1000:+.1f} ms (1 ms resolution pass)")
+            offset = refined
+        else:
+            print("Refinement inconclusive; keeping the coarse offset.")
+    return DriftModel.constant(offset)
+
+
+# ---------------------------------------------------------------------------
 # sync command
 
 
@@ -239,54 +453,21 @@ def cmd_sync(args: argparse.Namespace) -> int:
     elif corr_lang and corr_lang == _language_of(other_track):
         print(f"Correlating the {corr_lang!r} audio of both files.")
 
-    # ---- determine offset ------------------------------------------------
-    if args.offset_ms is not None:
-        offset = args.offset_ms / 1000.0
-        print(f"Using manual offset: {args.offset_ms:+.1f} ms")
+    # ---- determine offset (and drift) ------------------------------------
+    model = _determine_model(args, ref, other, ref_track, other_track, other_key)
+    shift = Shift(delay=model.displacement, factor=model.factor)
+
+    end = ref.duration or (max(s.time for s in model.samples) if model.samples else 0.0)
+    start_ms, end_ms = model.offset_at(0.0) * 1000.0, model.offset_at(end) * 1000.0
+    if model.has_drift:
+        summary = f"{start_ms:+.0f} ms at 0:00:00 -> {end_ms:+.0f} ms at {hms(end)}"
+        print(f"\nEvery track taken from file {other_key.upper()} will be retimed by "
+              f"t x {model.factor.format()} {shift.delay * 1000:+.0f} ms, so the shift "
+              f"follows the drift: {summary}.\n")
     else:
-        scan = args.scan_seconds if args.scan_seconds > 0 else None
-        scan_note = f"first {scan:.0f} s" if scan else "entire file"
-        hop_s = args.hop_ms / 1000.0
-        print(f"Analyzing loudness envelopes ({scan_note}, {args.hop_ms:g} ms resolution)...")
-        env_ref = extract_envelope(
-            ref.path, ref_track.type_index, args.sample_rate, args.hop_ms, duration=scan
-        )
-        env_other = extract_envelope(
-            other.path, other_track.type_index, args.sample_rate, args.hop_ms, duration=scan
-        )
-        result = find_offset(env_ref, env_other, hop_s, max_lag_s=args.max_offset)
-        offset = result.offset
-        print(f"Coarse offset: {offset * 1000:+.1f} ms "
-              f"(score {result.score:.2f}, peak ratio {result.peak_ratio:.2f})")
-        if result.score < 0.25 or result.peak_ratio < 1.2:
-            print("warning: correlation peak is weak; the detected offset may be wrong. "
-                  "Consider a longer --scan-seconds, different tracks, or --offset-ms.",
-                  file=sys.stderr)
-            unused = [
-                lang for lang in shared_audio_languages(ref, other)
-                if lang != _language_of(ref_track) or lang != _language_of(other_track)
-            ]
-            if unused:
-                print(f"hint: both files carry {unused[0]!r} audio; "
-                      f"--sync-track {unused[0]} correlates that pair, which usually "
-                      "matches much more sharply.", file=sys.stderr)
-
-        if not args.no_refine:
-            refined = refine_offset(
-                ref.path, ref_track.type_index,
-                other.path, other_track.type_index,
-                offset, ref.duration, other.duration,
-                sample_rate=args.sample_rate,
-            )
-            if refined is not None:
-                print(f"Refined offset: {refined * 1000:+.1f} ms (1 ms resolution pass)")
-                offset = refined
-            else:
-                print("Refinement inconclusive; keeping the coarse offset.")
-
-    direction = "delayed" if offset >= 0 else "advanced"
-    print(f"\nAll tracks taken from file {other_key.upper()} will be {direction} "
-          f"by {abs(offset) * 1000:.1f} ms.\n")
+        direction = "delayed" if model.offset0 >= 0 else "advanced"
+        print(f"\nAll tracks taken from file {other_key.upper()} will be {direction} "
+              f"by {abs(model.offset0) * 1000:.1f} ms.\n")
 
     # ---- select tracks and mux ------------------------------------------
     selection = _select_tracks(args, infos, ref_key)
@@ -297,13 +478,17 @@ def cmd_sync(args: argparse.Namespace) -> int:
     if not streams:
         raise SystemExit("error: no tracks selected for the output")
 
+    if model.has_drift:
+        moved = f"{start_ms:+.0f} .. {end_ms:+.0f} ms"
+    else:
+        moved = f"{start_ms:+.1f} ms"
     print("Output layout:")
     for i, (key, t) in enumerate(selection):
-        shift = f"{offset * 1000:+.1f} ms" if key == other_key else "reference"
+        note = moved if key == other_key else "reference"
         print(f"  #{i}: {_TYPE_NAMES.get(t.type, t.type):<8} from {key.upper()} "
-              f"[{t.selector}] {t.describe():<30} ({shift})")
+              f"[{t.selector}] {t.describe():<30} ({note})")
 
-    cmd = build_command(ref.path, other.path, offset, streams, args.output)
+    cmd = build_command(ref.path, other.path, shift, streams, args.output)
     print(f"\nmkvmerge command:\n  {shlex.join(cmd)}\n")
     if args.dry_run:
         print("Dry run: not writing the output file.")
@@ -370,6 +555,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--offset-ms", type=float, default=None, metavar="MS",
                         help="skip analysis and shift the other file by this many "
                              "milliseconds (positive = delay)")
+    p_sync.add_argument("--drift", choices=("auto", "off"), default="auto",
+                        help="measure the offset at several points across the whole "
+                             "file and correct a progressive drift (tracks that start "
+                             "in sync and slide apart). 'off' measures a single offset "
+                             "(default: auto)")
+    p_sync.add_argument("--drift-probes", type=int, default=9, metavar="N",
+                        help="how many points across the file the drift analysis "
+                             "measures (default: 9)")
+    p_sync.add_argument("--drift-window", type=float, default=30.0, metavar="S",
+                        help="length of each drift probe in seconds (default: 30)")
+    p_sync.add_argument("--max-drift", type=float, default=6.0, metavar="PCT",
+                        help="largest speed difference the drift search considers, in "
+                             "percent (default: 6, which covers the 4.17%% PAL speed-up)")
+    p_sync.add_argument("--speed-ratio", metavar="R", default=None,
+                        help="skip the drift analysis and stretch the other file's "
+                             "timestamps by this ratio, e.g. '25/24' for a PAL "
+                             "speed-up, '1001/1000' for NTSC pulldown, or 'fps' to "
+                             "derive it from the two files' frame rates")
     p_sync.add_argument("--scan-seconds", type=float, default=600.0, metavar="S",
                         help="how much of each file to analyze for the offset; 0 = whole "
                              "file (default: 600). Only this much audio is decoded, so "

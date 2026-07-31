@@ -1,12 +1,19 @@
 """Build and run the final mkvmerge (MKVToolNix) mux command.
 
-The offset is measured elsewhere (see ``analysis.py``); this module only
-assembles the muxer command.  Merging is done with ``mkvmerge`` rather than
-ffmpeg because ffmpeg's ``-itsoffset`` + stream-copy path can corrupt tracks
-taken from the shifted input (timestamps and codec priming get mangled).
-mkvmerge instead applies a clean per-track delay with ``--sync`` while
-remuxing, so every track — audio and subtitles alike — from the non-reference
-file comes through intact and shifted by the measured amount.
+The offset is measured elsewhere (see ``analysis.py`` and ``drift.py``); this
+module only assembles the muxer command.  Merging is done with ``mkvmerge``
+rather than ffmpeg because ffmpeg's ``-itsoffset`` + stream-copy path can
+corrupt tracks taken from the shifted input (timestamps and codec priming get
+mangled).  mkvmerge instead applies a clean per-track correction with
+``--sync`` while remuxing, so every track — audio and subtitles alike — from
+the non-reference file comes through intact.
+
+``--sync TID:d,o/p`` retimes a track as ``t_out = t_src * (o/p) + d ms``: the
+delay ``d`` fixes a constant offset, the factor ``o/p`` fixes a *drift*, i.e.
+two files that run at slightly different speeds and therefore slide apart the
+longer they play.  Both are applied while copying the stream data untouched,
+so a 4 % PAL speed-up costs nothing but a remux.  Note that mkvmerge only
+accepts a whole number of milliseconds for ``d``.
 
 Only the tracks that were selected are copied; the reference file keeps its
 attachments (fonts, cover art, chapters), while attachments/chapters from the
@@ -19,8 +26,9 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
+from .drift import Ratio
 from .probe import Track
 
 # mkvmerge only writes Matroska containers.
@@ -42,6 +50,23 @@ class OutputStream:
     @property
     def map_arg(self) -> str:
         return f"{self.input_index}:{self.track.selector}"
+
+
+@dataclass
+class Shift:
+    """The correction applied to every track of the non-reference file.
+
+    ``t_out = t_src * factor + delay`` — ``delay`` in seconds, ``factor`` a
+    timestamp stretch that compensates a speed difference between the files.
+    """
+
+    delay: float = 0.0
+    factor: Ratio = field(default_factory=lambda: Ratio(1.0, 1.0))
+
+    def sync_value(self) -> str:
+        """The right-hand side of ``--sync TID:``."""
+        ms = _fmt_ms(self.delay * 1000.0)
+        return ms if self.factor.is_unity else f"{ms},{self.factor.format()}"
 
 
 def _identify(path: str) -> dict[tuple[str, int], int]:
@@ -72,18 +97,15 @@ def _identify(path: str) -> dict[tuple[str, int], int]:
 
 
 def _fmt_ms(ms: float) -> str:
-    """Format a millisecond delay for --sync (integer when whole, else 3 dp)."""
-    rounded = round(ms, 3)
-    if rounded == int(rounded):
-        return str(int(rounded))
-    return f"{rounded:.3f}"
+    """Format a delay for --sync; mkvmerge only accepts whole milliseconds there."""
+    return str(int(round(ms)))
 
 
 def _file_options(
     input_index: int,
     kept: list[int],
     kept_by_type: dict[str, list[int]],
-    offset_ms: float,
+    shift: Shift,
     keep_attachments: bool,
 ) -> list[str]:
     """Per-file mkvmerge options: which tracks to keep and how to shift them."""
@@ -107,15 +129,16 @@ def _file_options(
         opts += ["--no-attachments", "--no-chapters", "--no-global-tags", "--no-buttons"]
 
     if input_index != 0:
+        value = shift.sync_value()
         for tid in kept:
-            opts += ["--sync", f"{tid}:{_fmt_ms(offset_ms)}"]
+            opts += ["--sync", f"{tid}:{value}"]
     return opts
 
 
 def build_command(
     ref_path: str,
     other_path: str,
-    offset: float,
+    shift: Shift | float,
     streams: list[OutputStream],
     out_path: str,
     include_ref_attachments: bool = True,
@@ -127,7 +150,8 @@ def build_command(
             f"extension {ext or '(none)'}. Use a .mkv output file."
         )
 
-    offset_ms = offset * 1000.0
+    if not isinstance(shift, Shift):  # a plain offset in seconds still works
+        shift = Shift(delay=shift)
     id_maps = {0: _identify(ref_path), 1: _identify(other_path)}
     paths = {0: ref_path, 1: other_path}
 
@@ -154,7 +178,7 @@ def build_command(
         for _, mkv_id, track in entries:
             kept_by_type.setdefault(track.type, []).append(mkv_id)
         keep_attachments = input_index == 0 and include_ref_attachments
-        cmd += _file_options(input_index, kept, kept_by_type, offset_ms, keep_attachments)
+        cmd += _file_options(input_index, kept, kept_by_type, shift, keep_attachments)
         cmd.append(paths[input_index])
 
     # Force the output track order to match the requested selection order.
