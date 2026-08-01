@@ -18,6 +18,11 @@ It works across different-language dubs: the comparison uses log-compressed
 loudness envelopes, which line up on music, effects and mix dynamics even
 when the dialogue differs.
 
+When the two releases run at **different frame rates**, a delay alone is not
+enough — they play at different speeds, so they pull apart as the film goes
+on. That is detected and undone too; see [Different frame
+rates](#different-frame-rates-drift).
+
 Foreign releases often keep the original audio next to their dub. When both
 files carry a track in the *same* language, that pair is detected and
 correlated automatically — dialogue then lines up too, not just music and
@@ -123,6 +128,70 @@ The correlation track only decides *how the offset is measured* — which
 tracks end up in the output is `--keep` / `--discard`, and the shift applies
 to every track taken from the non-reference file.
 
+### Different frame rates (drift)
+
+A film shot at 24 fps and issued on PAL at 25 fps is not re-timed, it is
+*played faster*: 100 minutes become 96. Merge a track from one into the other
+and no single delay can hold — line up the opening and you are two and a half
+minutes out by the end. Same story for 23.976 vs 25, and for the 0.1 %
+difference between 24 and 23.976.
+
+audio-sync measures that ratio and undoes it. By default (`--drift auto`) it:
+
+1. compares the two files' frame rates and runtimes, and tries the standard
+   conversion ratios (25/24, 25/23.976, 1.001, …) against the audio;
+2. re-measures the offset at five points spread across the whole file and
+   fits a line through them — the slope *is* the speed ratio, pinned down to
+   about a millisecond per hour;
+3. snaps the result to the exact rational ratio when it matches a standard
+   conversion, so the correction never accumulates a rounding error;
+4. applies it only if it is worth applying: more than `--drift-min-ms` of
+   total drift, and statistically solid.
+
+Files that really do share a timeline are left alone, and `--drift off`
+restores the plain single-delay behaviour.
+
+```sh
+# nothing to do differently: a 25 fps dub merged into a 23.976 fps release
+audio-sync sync movie-23.976.mkv movie-pal-25.mkv --keep a:v,a:a,b:a:ger,b:s -o merged.mkv
+
+# the metadata lies, or there is no video to read it from
+audio-sync sync A.mkv B.mkv --fps-a 23.976 --fps-b 25 -o merged.mkv
+
+# skip detection entirely
+audio-sync sync A.mkv B.mkv --speed-ratio 25/24 -o merged.mkv
+```
+
+What each kind of track gets:
+
+| Track | How it is conformed |
+| --- | --- |
+| Subtitles | Timestamps scaled by the exact ratio (`--sync TID:delay,25/24`). Lossless — a subtitle *is* a pair of timestamps. |
+| Audio | Decoded, resampled to the new length and re-encoded (`--stretch-mode`). This is the only way to keep it sample-accurate. |
+| Video | Copied untouched. The reference file's video defines the timeline; video taken from the *other* file is retimed by the muxer, still without re-encoding. |
+
+Audio is the one that has to be re-encoded, and there is a choice about pitch:
+
+- `--stretch-mode resample` (the default) plays the samples at a different
+  rate, exactly reversing the speed conversion that caused the drift. The
+  pitch follows — which is what you want for a PAL dub, since it puts the
+  voices back to the pitch they were recorded at.
+- `--stretch-mode tempo` time-stretches instead and leaves the pitch where it
+  is, for when the dub already sounds right and only its length is wrong.
+- `--stretch-mode timestamps` re-encodes nothing and lets the muxer scale the
+  audio timestamps as well. Cheap and lossless, but the blocks then claim a
+  duration that does not match the samples inside them and the player has to
+  paper over the difference for the whole film. Fine for a ratio of a few ms
+  per hour, poor at PAL scale.
+
+`--stretch-codec` picks the codec for the re-encode (default `flac`, so no
+further quality is lost; `opus`, `eac3` and friends are far smaller).
+
+Nothing about sync requires re-encoding the video. If a player of yours
+insists on a constant, standard frame rate, `--video-fps 23.976` will
+re-encode it anyway — that is a slow, lossy pass over the whole film, and it
+does not change the timeline, so use it only when a device demands it.
+
 ### Options (`sync`)
 
 | Option | Meaning |
@@ -141,6 +210,24 @@ to every track taken from the non-reference file.
 | `--hop-ms MS` | Coarse envelope resolution (default 10 ms). |
 | `--no-refine` | Skip the second, 1 ms-resolution pass. |
 | `--dry-run` | Print the analysis and the mkvmerge command without writing anything. |
+
+Speed / frame rate:
+
+| Option | Meaning |
+| --- | --- |
+| `--drift {auto,on,off}` | Detect a speed difference (default `auto`). `on` also sweeps every plausible ratio, for conversions no standard frame rate explains; `off` assumes a constant delay. |
+| `--speed-ratio RATIO` | Skip detection and stretch by this factor, e.g. `25/24`. |
+| `--fps-a FPS` / `--fps-b FPS` | Frame rate of each file, when the metadata is wrong or missing. |
+| `--drift-min-ms MS` | Ignore a speed difference adding up to less than this over the file (default 100). |
+| `--drift-anchors N` | How many points across the file the offset is re-measured at (default 5). |
+| `--drift-window S` | Length of each of those windows (default 30 s). |
+| `--drift-search S` | How far around its predicted position each measurement may look. |
+| `--stretch-mode MODE` | `auto` / `resample` / `tempo` / `timestamps` — how audio is conformed. |
+| `--stretch-codec CODEC` | Codec for re-encoded audio (default `flac`). |
+| `--stretch-bitrate RATE` | Bitrate for a lossy `--stretch-codec`, e.g. `448k`. |
+| `--video-fps FPS` | Re-encode the output video to this constant frame rate (not needed for sync). |
+| `--video-encoder` / `--video-crf` / `--video-preset` | Encoder settings for `--video-fps`. |
+| `--temp-dir DIR` / `--keep-temp` | Where re-encoded tracks are written, and whether they survive. |
 
 ### Track specs (`--keep` / `--discard`)
 
@@ -168,9 +255,21 @@ removes from that default; `--keep` replaces it entirely.
    score (a warning is printed when the match looks weak).
 3. A refinement pass re-runs the correlation at 1 ms resolution over a
    ~60 s window centered in the overlap.
-4. mkvmerge applies the shift with a per-track `--sync` on every track taken
+4. Unless `--drift off`, the offset is then re-measured at several points
+   spread across the whole file. Fitting a line through those measurements
+   separates "the dub starts 2 s late" (a constant delay) from "the dub runs
+   4 % fast" (a speed difference); the slope is the speed ratio and the
+   intercept is the delay. A ratio close to a standard frame-rate conversion
+   is snapped to the exact rational form.
+5. mkvmerge applies the shift with a per-track `--sync` on every track taken
    from the non-reference file, so all its tracks — audio and subtitles —
-   move together while stream data is copied bit-exact.
+   move together while stream data is copied bit-exact. When a speed ratio
+   applies, the same `--sync` carries it for subtitles and video, and the
+   audio is resampled to its new length by FFmpeg first.
+
+The whole relation between the two files is `t_ref = scale × t_other +
+offset`; `scale = 1` is the ordinary case and everything above is about
+finding out when it is not.
 
 ## Development
 
@@ -181,4 +280,7 @@ python -m pytest
 
 The integration tests generate small synthetic "two dubs of the same movie"
 files with FFmpeg and verify the detected offset and the alignment of the
-muxed output. The muxing tests additionally require `mkvmerge`.
+muxed output. One fixture is a synthetic PAL speedup — same material, 24 fps
+against 25 fps — used to check that the ratio is recovered exactly and that
+the merged output still lines up at the *end* of the file, not just at the
+start. The muxing tests additionally require `mkvmerge`.

@@ -4,6 +4,10 @@ File A and file B share a background track (a non-repeating sequence of noise
 bursts, so the envelope correlation has a single sharp peak) but carry
 different foreground tones, mimicking two different-language dubs.  File B's
 audio is the shared track delayed by OFFSET_S.
+
+The `media_drift` fixture goes further and mimics a PAL speedup: file B holds
+the same material *played faster*, at 25 fps against file A's 24, so no single
+delay can keep them together.
 """
 
 from __future__ import annotations
@@ -11,6 +15,7 @@ from __future__ import annotations
 import shutil
 import subprocess
 import wave
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
@@ -20,6 +25,13 @@ SR = 8000
 DUR_S = 25.0
 OFFSET_S = 1.7  # file B lags file A by this much
 DUAL_ENG_OFFSET_S = 0.9  # lag of the original-language track in the `media_dual` fixture
+
+# --- the different-frame-rate ("PAL speedup") fixture ---
+DRIFT_DUR_S = 120.0
+DRIFT_RATIO = Fraction(25, 24)  # reference time = RATIO * file B time
+DRIFT_DELAY_S = 1.2  # file B's content also starts this late, in B's own timeline
+DRIFT_OFFSET_S = -float(DRIFT_RATIO) * DRIFT_DELAY_S  # what `sync` should measure
+DRIFT_SUB_TIMES = (8.0, 60.0, 112.0)  # subtitle cues, in file A's timeline
 
 _HAVE_FFMPEG = shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is not None
 _HAVE_MKVMERGE = shutil.which("mkvmerge") is not None
@@ -65,11 +77,18 @@ def _write_srt(path: Path, label: str) -> None:
     )
 
 
-def _mux(video_out: Path, audio: list[tuple[Path, str]], srt: Path, sub_lang: str) -> None:
+def _mux(
+    video_out: Path,
+    audio: list[tuple[Path, str]],
+    srt: Path,
+    sub_lang: str,
+    duration: float = DUR_S,
+    fps: str = "10",
+) -> None:
     """Mux a dummy video, one or more audio tracks (wav, language) and one subtitle track."""
     cmd = [
         "ffmpeg", "-nostdin", "-v", "error", "-y",
-        "-f", "lavfi", "-i", f"testsrc2=duration={DUR_S}:size=160x120:rate=10",
+        "-f", "lavfi", "-i", f"testsrc2=duration={duration}:size=160x120:rate={fps}",
     ]
     for wav, _ in audio:
         cmd += ["-i", str(wav)]
@@ -86,6 +105,21 @@ def _mux(video_out: Path, audio: list[tuple[Path, str]], srt: Path, sub_lang: st
         cmd += [f"-metadata:s:a:{i}", f"language={lang}"]
     cmd += ["-metadata:s:s:0", f"language={sub_lang}", str(video_out)]
     subprocess.run(cmd, check=True)
+
+
+def _write_srt_at(path: Path, times: list[float], label: str) -> None:
+    """An .srt with a two-second cue starting at each of `times`."""
+
+    def stamp(value: float) -> str:
+        hours, rest = divmod(value, 3600)
+        minutes, seconds = divmod(rest, 60)
+        return f"{int(hours):02d}:{int(minutes):02d}:{seconds:06.3f}".replace(".", ",")
+
+    blocks = [
+        f"{i}\n{stamp(t)} --> {stamp(t + 2.0)}\n{label} line {i}\n"
+        for i, t in enumerate(times, start=1)
+    ]
+    path.write_text("\n".join(blocks))
 
 
 def _delay(signal: np.ndarray, seconds: float) -> np.ndarray:
@@ -119,6 +153,51 @@ def media(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
     file_a, file_b = root / "fileA.mkv", root / "fileB.mkv"
     _mux(file_a, [(wav_a, "eng")], srt_a, "eng")
     _mux(file_b, [(wav_b, "ger")], srt_b, "ger")
+    return {"a": file_a, "b": file_b, "root": root}
+
+
+@pytest.fixture(scope="session")
+def media_drift(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
+    """Two releases of the same material running at different speeds.
+
+    File A is 24 fps and holds the material at its natural speed.  File B is
+    the same material issued at 25 fps -- every event happens 4 % earlier than
+    on A -- and starts DRIFT_DELAY_S late on top of that.  Its subtitles follow
+    its own timeline, exactly as a real PAL release's would.
+
+    A constant delay cannot align these two: whatever value lines up the
+    opening lines up nothing else.
+    """
+    if not _HAVE_FFMPEG:
+        pytest.skip("ffmpeg/ffprobe not installed")
+    root = tmp_path_factory.mktemp("media_drift")
+    n = int(DRIFT_DUR_S * SR)
+    rng = np.random.default_rng(2024)
+    shared = _shared_background(rng, n)
+    t = np.arange(n) / SR
+
+    # Content at file B's time u is file A's content at (u - delay) * ratio.
+    source_times = (t - DRIFT_DELAY_S) * float(DRIFT_RATIO)
+    sped_up = np.interp(source_times, t, shared, left=0.0, right=0.0)
+
+    audio_a = shared + 0.08 * np.sin(2 * np.pi * 440 * t)
+    audio_b = sped_up + 0.08 * np.sin(2 * np.pi * 660 * t)
+
+    wav_a, wav_b = root / "a.wav", root / "b.wav"
+    _write_wav(wav_a, audio_a)
+    _write_wav(wav_b, audio_b)
+
+    srt_a, srt_b = root / "a.srt", root / "b.srt"
+    _write_srt_at(srt_a, list(DRIFT_SUB_TIMES), "english")
+    _write_srt_at(
+        srt_b,
+        [time / float(DRIFT_RATIO) + DRIFT_DELAY_S for time in DRIFT_SUB_TIMES],
+        "german",
+    )
+
+    file_a, file_b = root / "fileA_24.mkv", root / "fileB_25.mkv"
+    _mux(file_a, [(wav_a, "eng")], srt_a, "eng", duration=DRIFT_DUR_S, fps="24")
+    _mux(file_b, [(wav_b, "ger")], srt_b, "ger", duration=DRIFT_DUR_S, fps="25")
     return {"a": file_a, "b": file_b, "root": root}
 
 
