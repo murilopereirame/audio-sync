@@ -32,6 +32,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from dataclasses import dataclass
 from fractions import Fraction
@@ -215,8 +216,17 @@ class Workspace:
         self.path = tempfile.mkdtemp(prefix="audiosync-", dir=self._requested or None)
         return self
 
-    def __exit__(self, *exc_info) -> None:
-        if self.path and not self.keep:
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        if not self.path:
+            return
+        if exc_type is not None and os.listdir(self.path):
+            # Something failed after tracks were rendered.  Re-encoding a
+            # feature-length audio track costs minutes; throwing the result
+            # away on the way out would make every retry pay for it again.
+            print(f"note: the re-encoded tracks were kept in {self.path}",
+                  file=sys.stderr)
+            return
+        if not self.keep:
             shutil.rmtree(self.path, ignore_errors=True)
 
     def file(self, name: str) -> str:

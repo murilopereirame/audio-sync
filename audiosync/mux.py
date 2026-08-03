@@ -112,11 +112,14 @@ def _identify(path: str) -> dict[tuple[str, int], int]:
 
 
 def _fmt_ms(ms: float) -> str:
-    """Format a millisecond delay for --sync (integer when whole, else 3 dp)."""
-    rounded = round(ms, 3)
-    if rounded == int(rounded):
-        return str(int(rounded))
-    return f"{rounded:.3f}"
+    """Format a delay for --sync, which takes a whole number of milliseconds.
+
+    mkvmerge rejects a fractional displacement outright ("Invalid sync option"),
+    and nothing is lost by rounding: Matroska's default timestamp scale is
+    1 ms, so that is the finest delay the container can express anyway.  The
+    stretch factor beside it is a different matter — that one takes floats.
+    """
+    return str(int(round(ms)))
 
 
 def _fmt_drift(drift: Fraction | float) -> str:

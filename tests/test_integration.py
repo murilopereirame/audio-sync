@@ -343,6 +343,18 @@ def test_tracks_command_shows_frame_rates(media_drift, capsys):
 
 
 @requires_mkvmerge
+def test_a_fractional_offset_still_muxes(media, tmp_path: Path):
+    """mkvmerge takes whole milliseconds only; a measured offset rarely is one."""
+    out = tmp_path / "fractional.mkv"
+    rc = main([
+        "sync", str(media["a"]), str(media["b"]),
+        "--offset-ms", "-1700.4", "-o", str(out),
+    ])
+    assert rc == 0
+    assert out.exists()
+
+
+@requires_mkvmerge
 def test_dry_run_writes_nothing(media, tmp_path: Path, capsys):
     out = tmp_path / "never.mkv"
     rc = main([

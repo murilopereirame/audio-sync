@@ -151,9 +151,25 @@ def test_drift_is_passed_to_mkvmerge_as_an_exact_ratio():
 
 
 def test_a_measured_ratio_is_passed_as_a_decimal():
-    streams = [OutputStream(input_index=1, track=_track("a"), delay_ms=12.5, drift=1.0043)]
+    streams = [OutputStream(input_index=1, track=_track("a"), delay_ms=12.4, drift=1.0043)]
     cmd = build_command(_inputs(), streams, "out.mkv")
-    assert "0:12.500,1.0043" in cmd
+    assert "0:12,1.0043" in cmd
+
+
+def test_the_delay_is_always_a_whole_number_of_milliseconds():
+    """mkvmerge rejects a fractional displacement: 'Invalid sync option specified'.
+
+    Fitting a line through the anchor measurements yields a real-valued
+    intercept, so this is the normal case once a speed ratio is involved.
+    """
+    for delay, expected in ((-3162.575, "0:-3163"), (12.4, "0:12"), (-0.4, "0:0")):
+        streams = [OutputStream(input_index=1, track=_track("a"), delay_ms=delay)]
+        cmd = build_command(_inputs(), streams, "out.mkv")
+        assert expected in cmd
+    # and the same when a stretch factor rides along
+    streams = [OutputStream(input_index=1, track=_track("s"), delay_ms=-3162.575,
+                            drift=Fraction(1000, 1001))]
+    assert "1:-3163,1000/1001" in build_command(_inputs(), streams, "out.mkv")
 
 
 def test_reference_tracks_are_never_retimed():
