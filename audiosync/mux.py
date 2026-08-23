@@ -8,6 +8,13 @@ mkvmerge instead applies a clean per-track delay with ``--sync`` while
 remuxing, so every track — audio and subtitles alike — from the non-reference
 file comes through intact and shifted by the measured amount.
 
+``--sync`` does double duty: ``--sync TID:delay,num/den`` rewrites each
+timestamp as ``t * num/den + delay``, which is exactly the affine relation
+between two releases running at different speeds.  Subtitles are conformed
+this way outright — their start *and* duration scale, and nothing is lost.
+Audio usually arrives here already resampled to the right length (see
+``transcode.py``), as an extra input file, and then only needs the delay.
+
 Only the tracks that were selected are copied; the reference file keeps its
 attachments (fonts, cover art, chapters), while attachments/chapters from the
 other file are dropped to avoid duplicates.  mkvmerge streams packets through,
@@ -20,6 +27,7 @@ import json
 import os
 import subprocess
 from dataclasses import dataclass
+from fractions import Fraction
 
 from .probe import Track
 
@@ -35,13 +43,45 @@ class MuxError(RuntimeError):
 
 
 @dataclass
+class MuxInput:
+    """One source file handed to mkvmerge."""
+
+    path: str
+    keep_attachments: bool = False  # fonts, cover art, chapters and global tags
+    # Track ids, when the file's layout is known without asking mkvmerge.  The
+    # files this tool renders itself hold exactly one track, and they do not
+    # exist yet while the command is being built (or at all, on a dry run).
+    track_ids: dict[tuple[str, int], int] | None = None
+
+
+@dataclass
 class OutputStream:
-    input_index: int  # 0 = reference file, 1 = the other file
-    track: Track
+    """One track of the output: where it comes from and how it is retimed."""
+
+    input_index: int  # index into the MuxInput list
+    track: Track  # the original track: type, language, title
+    source_type_index: int | None = None  # position inside its input, when it differs
+    delay_ms: float = 0.0
+    drift: Fraction | float | None = None  # timestamp stretch factor; None/1 = none
+    set_metadata: bool = False  # re-declare language/title (for re-encoded tracks)
+
+    @property
+    def source_key(self) -> tuple[str, int]:
+        index = self.track.type_index if self.source_type_index is None else self.source_type_index
+        return self.track.type, index
 
     @property
     def map_arg(self) -> str:
-        return f"{self.input_index}:{self.track.selector}"
+        letter, index = self.source_key
+        return f"{self.input_index}:{letter}:{index}"
+
+    @property
+    def is_retimed(self) -> bool:
+        return bool(self.delay_ms) or _drift_factor(self.drift) != 1.0
+
+
+def _drift_factor(drift: Fraction | float | None) -> float:
+    return 1.0 if drift is None else float(drift)
 
 
 def _identify(path: str) -> dict[tuple[str, int], int]:
@@ -72,21 +112,43 @@ def _identify(path: str) -> dict[tuple[str, int], int]:
 
 
 def _fmt_ms(ms: float) -> str:
-    """Format a millisecond delay for --sync (integer when whole, else 3 dp)."""
-    rounded = round(ms, 3)
-    if rounded == int(rounded):
-        return str(int(rounded))
-    return f"{rounded:.3f}"
+    """Format a delay for --sync, which takes a whole number of milliseconds.
+
+    mkvmerge rejects a fractional displacement outright ("Invalid sync option"),
+    and nothing is lost by rounding: Matroska's default timestamp scale is
+    1 ms, so that is the finest delay the container can express anyway.  The
+    stretch factor beside it is a different matter — that one takes floats.
+    """
+    return str(int(round(ms)))
+
+
+def _fmt_drift(drift: Fraction | float) -> str:
+    """Format a stretch factor as mkvmerge's 'o/p'.
+
+    Exact ratios stay exact: a release converted with 25/24 is conformed with
+    25/24, not with 1.0416667, and never accumulates a rounding error.
+    """
+    if isinstance(drift, Fraction):
+        return f"{drift.numerator}/{drift.denominator}"
+    return f"{drift:.12g}"
+
+
+def _sync_arg(track_id: int, delay_ms: float, drift: Fraction | float | None) -> str:
+    factor = _drift_factor(drift)
+    if factor == 1.0:
+        return f"{track_id}:{_fmt_ms(delay_ms)}"
+    return f"{track_id}:{_fmt_ms(delay_ms)},{_fmt_drift(drift)}"
 
 
 def _file_options(
-    input_index: int,
-    kept: list[int],
-    kept_by_type: dict[str, list[int]],
-    offset_ms: float,
+    entries: list[tuple[int, OutputStream]],
     keep_attachments: bool,
 ) -> list[str]:
-    """Per-file mkvmerge options: which tracks to keep and how to shift them."""
+    """Per-file mkvmerge options: which tracks to keep and how to retime them."""
+    kept_by_type: dict[str, list[int]] = {}
+    for track_id, stream in entries:
+        kept_by_type.setdefault(stream.track.type, []).append(track_id)
+
     opts: list[str] = []
     for letter, keep_flag, drop_flag in (
         ("v", "--video-tracks", "--no-video"),
@@ -100,65 +162,70 @@ def _file_options(
             opts += [drop_flag]
 
     if keep_attachments:
-        # Keep the reference file's fonts/cover art; drop its data tracks only.
+        # Keep this file's fonts/cover art; drop its data tracks only.
         opts += ["--no-buttons"]
     else:
-        # Non-reference file: bring nothing but the selected tracks across.
+        # Bring nothing but the selected tracks across.
         opts += ["--no-attachments", "--no-chapters", "--no-global-tags", "--no-buttons"]
 
-    if input_index != 0:
-        for tid in kept:
-            opts += ["--sync", f"{tid}:{_fmt_ms(offset_ms)}"]
+    for track_id, stream in entries:
+        if stream.is_retimed:
+            opts += ["--sync", _sync_arg(track_id, stream.delay_ms, stream.drift)]
+        if stream.set_metadata:
+            if stream.track.language:
+                opts += ["--language", f"{track_id}:{stream.track.language}"]
+            if stream.track.title:
+                opts += ["--track-name", f"{track_id}:{stream.track.title}"]
     return opts
 
 
 def build_command(
-    ref_path: str,
-    other_path: str,
-    offset: float,
+    inputs: list[MuxInput],
     streams: list[OutputStream],
     out_path: str,
-    include_ref_attachments: bool = True,
 ) -> list[str]:
+    """Assemble the mkvmerge call that writes ``out_path``.
+
+    ``streams`` is in output order; mkvmerge is told that order explicitly, so
+    it survives the regrouping the command line needs (all options for one
+    input file have to sit together, before that file's name).
+    """
     ext = os.path.splitext(out_path)[1].lower()
     if ext not in _MATROSKA_EXT:
         raise MuxError(
             f"mkvmerge only writes Matroska containers; output {out_path!r} has "
             f"extension {ext or '(none)'}. Use a .mkv output file."
         )
+    if not streams:
+        raise MuxError("no tracks selected for the output")
 
-    offset_ms = offset * 1000.0
-    id_maps = {0: _identify(ref_path), 1: _identify(other_path)}
-    paths = {0: ref_path, 1: other_path}
+    id_maps = {
+        index: item.track_ids if item.track_ids is not None else _identify(item.path)
+        for index, item in enumerate(inputs)
+    }
 
     # Resolve each selected stream to its mkvmerge track id, preserving order.
-    resolved: list[tuple[int, int, Track]] = []  # (input_index, mkv_id, track)
-    for s in streams:
-        key = (s.track.type, s.track.type_index)
+    resolved: list[tuple[int, OutputStream]] = []  # (mkv_id, stream)
+    for stream in streams:
+        letter, type_index = stream.source_key
         try:
-            mkv_id = id_maps[s.input_index][key]
+            mkv_id = id_maps[stream.input_index][(letter, type_index)]
         except KeyError:
             raise MuxError(
-                f"mkvmerge did not report a {s.track.type!r} track #{s.track.type_index} "
-                f"in {paths[s.input_index]!r}"
+                f"mkvmerge did not report a {letter!r} track #{type_index} "
+                f"in {inputs[stream.input_index].path!r}"
             )
-        resolved.append((s.input_index, mkv_id, s.track))
+        resolved.append((mkv_id, stream))
 
     cmd = ["mkvmerge", "-o", out_path]
-    for input_index in (0, 1):
-        entries = [r for r in resolved if r[0] == input_index]
+    for index, item in enumerate(inputs):
+        entries = [(mkv_id, s) for mkv_id, s in resolved if s.input_index == index]
         if not entries:
             continue
-        kept = [mkv_id for _, mkv_id, _ in entries]
-        kept_by_type: dict[str, list[int]] = {}
-        for _, mkv_id, track in entries:
-            kept_by_type.setdefault(track.type, []).append(mkv_id)
-        keep_attachments = input_index == 0 and include_ref_attachments
-        cmd += _file_options(input_index, kept, kept_by_type, offset_ms, keep_attachments)
-        cmd.append(paths[input_index])
+        cmd += _file_options(entries, item.keep_attachments)
+        cmd.append(item.path)
 
-    # Force the output track order to match the requested selection order.
-    order = ",".join(f"{input_index}:{mkv_id}" for input_index, mkv_id, _ in resolved)
+    order = ",".join(f"{s.input_index}:{mkv_id}" for mkv_id, s in resolved)
     cmd += ["--track-order", order]
     return cmd
 

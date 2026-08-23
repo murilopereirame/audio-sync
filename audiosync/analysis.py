@@ -8,14 +8,25 @@ held in memory: a 3-hour movie collapses to a few megabytes of float32.
 Envelope cross-correlation is robust across different-language dubs because
 music, effects and the overall dynamics of the mix line up even when the
 dialogue does not.
+
+Two releases can also run at different *speeds* -- a 24 fps film played out at
+25 fps is 4 % short -- and then no single delay can hold: the tracks drift
+apart as the film goes on.  The relation between the two timelines is then
+affine, ``t_ref = scale * t_other + offset``, and this module measures both
+terms: :func:`search_scale` finds the speed ratio, :func:`measure_drift`
+sharpens it by re-measuring the offset at anchor points spread over the whole
+file and fitting a line through them.
 """
 
 from __future__ import annotations
 
 import subprocess
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 
 import numpy as np
+
+from .rates import PLAUSIBLE_MAX, PLAUSIBLE_MIN, is_plausible, standard_ratios
 
 _CHUNK = 1 << 20  # bytes read from the ffmpeg pipe at a time (1 MiB)
 
@@ -146,6 +157,296 @@ def find_offset(
     score = float(peak / denom) if denom > 0 else 0.0
 
     return OffsetResult(offset=lag * hop_s, score=score, peak_ratio=peak_ratio)
+
+
+# ---------------------------------------------------------------------------
+# Speed ratio (drift) detection
+#
+# Everything below models the two timelines as ``t_ref = scale * t_other +
+# offset``.  ``scale == 1`` is the ordinary constant-delay case the rest of the
+# tool assumes; anything else means the files run at different speeds.
+
+
+def resample_envelope(env: np.ndarray, scale: float, out_len: int | None = None) -> np.ndarray:
+    """Stretch an envelope in time by ``scale``, keeping the same hop grid.
+
+    Output sample ``j`` is taken from input position ``j / scale``, so the
+    result is what the track would have looked like had it been played
+    ``scale`` times slower.  Linear interpolation is plenty here: the envelope
+    is already a heavily smoothed version of the audio.
+    """
+    if scale == 1.0 and out_len is None:
+        return env
+    if len(env) == 0:
+        return env
+    if out_len is None:
+        out_len = max(1, int(round(len(env) * scale)))
+    positions = np.arange(out_len, dtype=np.float64) / scale
+    return np.interp(positions, np.arange(len(env), dtype=np.float64), env).astype(np.float32)
+
+
+def scale_candidates(
+    priors: list[float],
+    span_s: float,
+    grid_step_s: float = 1.0,
+    low: float = PLAUSIBLE_MIN,
+    high: float = PLAUSIBLE_MAX,
+) -> list[float]:
+    """Speed ratios worth trying: the likely ones, plus a grid over the rest.
+
+    The grid is spaced so that neighbouring candidates smear the correlation by
+    at most ``grid_step_s`` seconds over the ``span_s`` of material being
+    compared -- fine enough that the true ratio always falls inside the
+    capture range of some candidate, coarse enough to stay cheap.
+    """
+    step = min(5e-3, max(1e-4, grid_step_s / max(span_s, 1.0)))
+    grid = np.arange(low, high + step / 2, step)
+    values = [1.0, *priors, *(float(r) for r in standard_ratios()), *grid.tolist()]
+    unique: list[float] = []
+    for value in sorted(values):
+        if not is_plausible(value):
+            continue
+        if not unique or value - unique[-1] > step / 8:
+            unique.append(value)
+        elif abs(value - 1.0) < abs(unique[-1] - 1.0):
+            unique[-1] = value  # prefer the exact prior over a nearby grid point
+    return unique
+
+
+@dataclass
+class ScaleResult:
+    scale: float
+    offset: float  # seconds; t_ref = scale * t_other + offset
+    score: float
+    peak_ratio: float
+    unity_score: float  # score of the plain constant-delay hypothesis, for comparison
+
+    @property
+    def improvement(self) -> float:
+        """How much better than a constant delay this ratio explains the pair."""
+        return self.score / self.unity_score if self.unity_score > 0 else float("inf")
+
+
+def search_scale(
+    env_ref: np.ndarray,
+    env_other: np.ndarray,
+    hop_s: float,
+    candidates: list[float],
+    max_lag_s: float | None = None,
+) -> ScaleResult:
+    """Correlate the two envelopes once per candidate speed ratio; keep the best.
+
+    Stretching one envelope by a wrong ratio smears its peak, so the correct
+    ratio stands out as the one with the sharpest, strongest match.
+    """
+    best: ScaleResult | None = None
+    unity: float = 0.0
+    for scale in candidates:
+        stretched = resample_envelope(env_other, scale)
+        if len(stretched) < 4:
+            continue
+        res = find_offset(env_ref, stretched, hop_s, max_lag_s=max_lag_s)
+        if scale == 1.0:
+            unity = res.score
+        if best is None or res.score > best.score:
+            best = ScaleResult(
+                scale=scale, offset=res.offset, score=res.score,
+                peak_ratio=res.peak_ratio, unity_score=0.0,
+            )
+    if best is None:
+        raise AnalysisError("no usable speed ratio candidates")
+    best.unity_score = unity
+    return best
+
+
+@dataclass
+class Anchor:
+    """One local offset measurement, at a point in the non-reference timeline."""
+
+    other_time: float  # centre of the measured window, in the other file's timeline
+    residual: float  # seconds the current model was wrong by here
+    peak_ratio: float
+    accepted: bool
+
+
+@dataclass
+class DriftResult:
+    scale: float
+    offset: float  # seconds; t_ref = scale * t_other + offset
+    anchors: list[Anchor] = field(default_factory=list)
+    residual_ms: float = 0.0  # RMS distance of the anchors from the fitted line
+    scale_stderr: float = 0.0  # 1-sigma uncertainty of the slope
+    span_s: float = 0.0  # distance between the outermost anchors
+
+    @property
+    def accepted_anchors(self) -> list[Anchor]:
+        return [a for a in self.anchors if a.accepted]
+
+    def drift_over(self, duration: float) -> float:
+        """Seconds the tracks would drift apart over ``duration`` if left uncorrected."""
+        return (self.scale - 1.0) * duration
+
+    def is_significant(self, duration: float, min_drift_s: float) -> bool:
+        """True when the measured ratio is both big enough to hear and solid enough to trust."""
+        drift = abs(self.drift_over(duration))
+        if drift < min_drift_s:
+            return False
+        # Demand the slope be several sigma away from "no drift at all".
+        return abs(self.scale - 1.0) > max(3.0 * self.scale_stderr, 1e-7)
+
+
+def _fit_line(x: np.ndarray, y: np.ndarray) -> tuple[float, float, float, float]:
+    """Least-squares ``y = slope * x + intercept``; also returns RMS residual and slope stderr."""
+    x = np.asarray(x, dtype=np.float64)
+    y = np.asarray(y, dtype=np.float64)
+    n = len(x)
+    x_mean, y_mean = x.mean(), y.mean()
+    dx = x - x_mean
+    sxx = float((dx * dx).sum())
+    if sxx <= 0:
+        return 0.0, float(y_mean), 0.0, float("inf")
+    slope = float((dx * (y - y_mean)).sum() / sxx)
+    intercept = float(y_mean - slope * x_mean)
+    residuals = y - (slope * x + intercept)
+    rms = float(np.sqrt((residuals**2).mean()))
+    if n > 2:
+        sigma = float(np.sqrt((residuals**2).sum() / (n - 2)))
+        stderr = sigma / np.sqrt(sxx)
+    else:
+        # Two points fit a line exactly; fall back on the resolution of a single
+        # measurement (a few ms) spread over the baseline.
+        stderr = 0.005 / np.sqrt(sxx) if sxx > 0 else float("inf")
+    return slope, intercept, rms, float(stderr)
+
+
+def _anchor_positions(
+    lo_t: float, hi_t: float, window_s: float, margin_s: float, count: int
+) -> list[float]:
+    """Reference-timeline start times for ``count`` evenly spread measurement windows."""
+    usable = (hi_t - margin_s) - (lo_t + margin_s) - window_s
+    if usable < 0:
+        return []
+    first = lo_t + margin_s
+    if count <= 1:
+        return [first + usable / 2.0]
+    return [first + usable * k / (count - 1) for k in range(count)]
+
+
+def measure_drift(
+    ref_path: str,
+    ref_track: int,
+    other_path: str,
+    other_track: int,
+    scale: float,
+    offset: float,
+    ref_duration: float | None,
+    other_duration: float | None,
+    *,
+    anchors: int = 5,
+    window_s: float = 30.0,
+    search_s: float = 5.0,
+    sample_rate: int = 8000,
+    min_span_s: float = 30.0,
+    min_peak_ratio: float = 1.15,
+    progress: Callable[[int, int, int], None] | None = None,
+) -> DriftResult | None:
+    """Sharpen ``scale``/``offset`` by re-measuring the offset across the whole file.
+
+    A single correlation over the first minutes can only ever give the *local*
+    delay there.  Measuring it again near the end and fitting a line through
+    the measurements is what separates "the dub starts 2 s late" from "the dub
+    runs 4 % fast", and it pins the ratio down far more precisely than a
+    correlation of stretched envelopes can.
+
+    Two passes: the first with a wide search window and coarse resolution to
+    catch a badly wrong starting estimate, the second with the estimate from
+    the first pass folded in, which makes every window line up almost perfectly
+    and lets it measure to the millisecond.
+
+    Returns None when the files are too short (or too little of them overlaps)
+    to say anything about drift, in which case the caller should stay with a
+    plain constant delay.
+    """
+    if ref_duration is None or other_duration is None:
+        return None
+
+    result: DriftResult | None = None
+    passes = (
+        # (window search margin, envelope hop in ms)
+        (search_s, 10.0),
+        (max(0.5, min(search_s, 1.0)), 1.0),
+    )
+    for pass_index, (margin, hop_ms) in enumerate(passes):
+        hop_s = hop_ms / 1000.0
+        lo_t = max(0.0, offset)
+        hi_t = min(ref_duration, scale * other_duration + offset)
+        starts = _anchor_positions(lo_t, hi_t, window_s, margin, anchors)
+        if len(starts) < 2 or (starts[-1] - starts[0]) < min_span_s:
+            return result
+
+        measured: list[Anchor] = []
+        for index, t_start in enumerate(starts):
+            if progress is not None:
+                progress(pass_index, index, len(starts))
+            u_start = (t_start - offset) / scale
+            u_window = window_s / scale
+            try:
+                raw = extract_envelope(
+                    other_path, other_track, sample_rate, hop_ms,
+                    duration=u_window, start=u_start,
+                )
+                env_ref = extract_envelope(
+                    ref_path, ref_track, sample_rate, hop_ms,
+                    duration=window_s + 2 * margin, start=t_start - margin,
+                )
+            except AnalysisError:
+                continue
+            env_other = resample_envelope(raw, scale, out_len=int(round(window_s / hop_s)))
+            if len(env_other) < 4 or len(env_ref) < len(env_other):
+                continue
+            try:
+                res = find_offset(env_ref, env_other, hop_s, max_lag_s=2 * margin)
+            except AnalysisError:
+                continue
+            # env_ref starts `margin` before the window the stretched envelope
+            # covers, so a perfect model would put the peak exactly at `margin`.
+            residual = res.offset - margin
+            accepted = (
+                abs(residual) <= margin * 0.98 and res.peak_ratio >= min_peak_ratio
+            )
+            measured.append(
+                Anchor(
+                    other_time=u_start + u_window / 2.0,
+                    residual=residual,
+                    peak_ratio=res.peak_ratio,
+                    accepted=accepted,
+                )
+            )
+
+        good = [a for a in measured if a.accepted]
+        if len(good) < 2:
+            return result
+        span = good[-1].other_time - good[0].other_time
+        if span < min_span_s:
+            return result
+
+        slope, intercept, rms, stderr = _fit_line(
+            np.array([a.other_time for a in good]),
+            np.array([a.residual for a in good]),
+        )
+        scale = scale + slope
+        offset = offset + intercept
+        if not is_plausible(scale):
+            return result
+        result = DriftResult(
+            scale=scale,
+            offset=offset,
+            anchors=measured,
+            residual_ms=rms * 1000.0,
+            scale_stderr=stderr,
+            span_s=span,
+        )
+    return result
 
 
 def refine_offset(

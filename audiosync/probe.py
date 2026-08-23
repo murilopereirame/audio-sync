@@ -5,6 +5,9 @@ from __future__ import annotations
 import json
 import subprocess
 from dataclasses import dataclass, field
+from fractions import Fraction
+
+from .rates import format_rate
 
 # ffprobe codec_type -> ffmpeg stream specifier letter
 _TYPE_LETTER = {
@@ -20,6 +23,26 @@ class ProbeError(RuntimeError):
     pass
 
 
+def _frame_rate(stream: dict) -> Fraction | None:
+    """Frame rate of a video stream, preferring the averaged one.
+
+    ``avg_frame_rate`` is frames/duration and therefore describes how fast the
+    material actually plays; ``r_frame_rate`` is the smallest rate that can
+    express every timestamp, which for telecined or variable-rate video is a
+    multiple of the real one.  Both are '0/0' for streams that have neither.
+    """
+    for key in ("avg_frame_rate", "r_frame_rate"):
+        text = stream.get(key) or ""
+        try:
+            num, _, den = text.partition("/")
+            rate = Fraction(int(num), int(den or 1))
+        except (ValueError, ZeroDivisionError):
+            continue
+        if rate > 0:
+            return rate
+    return None
+
+
 @dataclass
 class Track:
     index: int  # absolute stream index in the file
@@ -30,6 +53,7 @@ class Track:
     title: str = ""
     channels: int | None = None
     sample_rate: int | None = None
+    frame_rate: Fraction | None = None  # video only
 
     @property
     def selector(self) -> str:
@@ -41,6 +65,8 @@ class Track:
             bits.append(self.language)
         if self.channels:
             bits.append(f"{self.channels}ch")
+        if self.frame_rate:
+            bits.append(f"{format_rate(self.frame_rate)}fps")
         if self.title:
             bits.append(repr(self.title))
         return " ".join(bits)
@@ -66,6 +92,14 @@ class MediaInfo:
     @property
     def subtitles(self) -> list[Track]:
         return self.of_type("s")
+
+    @property
+    def frame_rate(self) -> Fraction | None:
+        """Frame rate of the first video track, if the file has one."""
+        for track in self.video:
+            if track.frame_rate:
+                return track.frame_rate
+        return None
 
 
 def probe(path: str) -> MediaInfo:
@@ -110,6 +144,7 @@ def probe(path: str) -> MediaInfo:
             title=tags.get("title", ""),
             channels=stream.get("channels"),
             sample_rate=int(stream["sample_rate"]) if stream.get("sample_rate") else None,
+            frame_rate=_frame_rate(stream) if letter == "v" else None,
         )
         info.tracks.append(track)
     return info
