@@ -16,6 +16,11 @@ affine, ``t_ref = scale * t_other + offset``, and this module measures both
 terms: :func:`search_scale` finds the speed ratio, :func:`measure_drift`
 sharpens it by re-measuring the offset at anchor points spread over the whole
 file and fitting a line through them.
+
+:func:`compare_tracks` answers a different question -- not *when* two tracks
+line up, but *how alike* they are once they do -- by working on the raw
+waveform instead of the envelope, since the envelope's robustness across
+different dubs is exactly what would hide the difference here.
 """
 
 from __future__ import annotations
@@ -35,16 +40,14 @@ class AnalysisError(RuntimeError):
     pass
 
 
-def extract_envelope(
+def _decode_command(
     path: str,
     audio_type_index: int,
-    sample_rate: int = 8000,
-    hop_ms: float = 10.0,
+    sample_rate: int,
     duration: float | None = None,
     start: float | None = None,
-) -> np.ndarray:
-    """Stream-decode one audio track and return its RMS envelope (one value per hop)."""
-    hop = max(1, int(round(sample_rate * hop_ms / 1000.0)))
+) -> list[str]:
+    """ffmpeg invocation that decodes one audio track to mono s16le PCM on stdout."""
     cmd = ["ffmpeg", "-nostdin", "-v", "error"]
     if start is not None and start > 0:
         cmd += ["-ss", f"{start:.6f}"]
@@ -57,11 +60,25 @@ def extract_envelope(
         "-ac", "1",
         # first_pts=0 materializes container-level delays (e.g. an mkv audio
         # track whose timestamps start late) as actual leading silence, and
-        # async fills timestamp gaps, so the envelope reflects real timing.
+        # async fills timestamp gaps, so the decode reflects real timing.
         "-af", f"aresample={sample_rate}:async=1000:first_pts=0",
         "-f", "s16le",
         "-",
     ]
+    return cmd
+
+
+def extract_envelope(
+    path: str,
+    audio_type_index: int,
+    sample_rate: int = 8000,
+    hop_ms: float = 10.0,
+    duration: float | None = None,
+    start: float | None = None,
+) -> np.ndarray:
+    """Stream-decode one audio track and return its RMS envelope (one value per hop)."""
+    hop = max(1, int(round(sample_rate * hop_ms / 1000.0)))
+    cmd = _decode_command(path, audio_type_index, sample_rate, duration, start)
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     assert proc.stdout is not None
 
@@ -93,6 +110,34 @@ def extract_envelope(
     return np.concatenate(pieces)
 
 
+def decode_waveform(
+    path: str,
+    audio_type_index: int,
+    sample_rate: int,
+    duration: float | None = None,
+    start: float | None = None,
+) -> np.ndarray:
+    """Decode a short slice of one audio track to mono float32 PCM in [-1, 1].
+
+    Unlike :func:`extract_envelope`, nothing is reduced here -- the whole
+    slice is held in memory at once -- so this is meant for the short windows
+    :func:`compare_tracks` uses (a few seconds each), not for scanning
+    minutes or hours of audio.
+    """
+    cmd = _decode_command(path, audio_type_index, sample_rate, duration, start)
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if proc.returncode != 0:
+        raise AnalysisError(
+            f"ffmpeg failed decoding audio from {path!r}: "
+            f"{proc.stderr.decode(errors='replace').strip()}"
+        )
+    if not proc.stdout:
+        raise AnalysisError(f"no audio decoded from {path!r} (track a:{audio_type_index})")
+    x = np.frombuffer(proc.stdout, dtype="<i2").astype(np.float32)
+    x /= 32768.0
+    return x
+
+
 def _normalize(env: np.ndarray) -> np.ndarray:
     """Log-compress and center an envelope so mix loudness differences matter less."""
     e = np.log1p(env * 1000.0)
@@ -101,6 +146,24 @@ def _normalize(env: np.ndarray) -> np.ndarray:
     if std > 0:
         e /= std
     return e
+
+
+def _fft_xcorr(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Full linear cross-correlation of ``a`` and ``b`` at every integer lag, via FFT.
+
+    Returns ``(lags, values)`` with ``values[i] = sum_t a[t] * b[t - lags[i]]``:
+    positive lags mean ``b`` has to be delayed to line up with ``a``.
+    """
+    n = len(a) + len(b) - 1
+    nfft = 1 << (n - 1).bit_length()
+    corr = np.fft.irfft(np.fft.rfft(a, nfft) * np.conj(np.fft.rfft(b, nfft)), nfft)
+    # corr[k] = sum_t a[t] * b[t - k]  (circular): positive lags k live at the
+    # front of the array, negative lags at the back.
+    pos = corr[: len(a)]
+    neg = corr[nfft - (len(b) - 1):]
+    values = np.concatenate([neg, pos])
+    lags = np.concatenate([np.arange(-(len(b) - 1), 0), np.arange(0, len(a))])
+    return lags, values
 
 
 @dataclass
@@ -123,15 +186,7 @@ def find_offset(
     """
     a = _normalize(env_ref)
     b = _normalize(env_other)
-    n = len(a) + len(b) - 1
-    nfft = 1 << (n - 1).bit_length()
-    corr = np.fft.irfft(np.fft.rfft(a, nfft) * np.conj(np.fft.rfft(b, nfft)), nfft)
-    # corr[k] = sum_t a[t] * b[t - k]  (circular): positive lags k live at the
-    # front of the array, negative lags at the back.
-    pos = corr[: len(a)]
-    neg = corr[nfft - (len(b) - 1):]
-    values = np.concatenate([neg, pos])
-    lags = np.concatenate([np.arange(-(len(b) - 1), 0), np.arange(0, len(a))])
+    lags, values = _fft_xcorr(a, b)
 
     if max_lag_s is not None:
         max_lag = int(round(max_lag_s / hop_s))
@@ -496,3 +551,152 @@ def refine_offset(
     if abs(res.offset) > max_residual_s or res.peak_ratio < 1.05:
         return None
     return coarse_offset + res.offset
+
+
+# ---------------------------------------------------------------------------
+# Fine-grained similarity ("compare"): telling apart two same-language tracks
+# that are actually different recordings.
+#
+# Envelope cross-correlation (above) is deliberately robust across different
+# dubs of the same film -- music, effects and mix dynamics line up even when
+# the dialogue does not -- which is exactly wrong for this question. Here we
+# work on the raw waveform instead of the RMS envelope (no log-compression:
+# that is precisely what flattens the dialogue-level detail this needs), in
+# several short windows spread across the file, and aggregate. Two encodes of
+# the *same* dub correlate highly almost everywhere; two different dubs only
+# correlate during shared music/SFX passages, not during dialogue.
+
+
+def _zscore(x: np.ndarray) -> np.ndarray:
+    """Center and unit-scale raw samples -- no log compression, unlike ``_normalize``."""
+    x = x.astype(np.float64) - x.mean()
+    std = x.std()
+    if std > 0:
+        x /= std
+    return x
+
+
+def raw_correlation(window_ref: np.ndarray, window_other: np.ndarray, max_lag: int) -> float:
+    """Best normalized cross-correlation between two raw-waveform windows, within ``max_lag`` samples.
+
+    By Cauchy-Schwarz this is always in [-1, 1] regardless of window length or
+    overlap, so it can be aggregated across windows directly.
+    """
+    if len(window_ref) == 0 or len(window_other) == 0:
+        return 0.0
+    a, b = _zscore(window_ref), _zscore(window_other)
+    na, nb = float(np.linalg.norm(a)), float(np.linalg.norm(b))
+    if na == 0.0 or nb == 0.0:
+        return 0.0
+    lags, values = _fft_xcorr(a, b)
+    mask = np.abs(lags) <= max_lag
+    if not mask.any():
+        return 0.0
+    return float(values[mask].max()) / (na * nb)
+
+
+def _rms(x: np.ndarray) -> float:
+    return float(np.sqrt(np.mean(x.astype(np.float64) ** 2))) if len(x) else 0.0
+
+
+@dataclass
+class WindowScore:
+    """One comparison window's result."""
+
+    ref_time: float  # window start, in the reference file's timeline
+    correlation: float = 0.0  # raw_correlation() result, in [-1, 1]
+    used: bool = False  # False when the window was too quiet or failed to decode
+
+
+@dataclass
+class CompareResult:
+    similarity: float  # 0..1, aggregated across usable windows
+    offset: float  # seconds; positive = the other file's track lags the reference's
+    windows: list[WindowScore] = field(default_factory=list)
+
+    @property
+    def usable_windows(self) -> list[WindowScore]:
+        return [w for w in self.windows if w.used]
+
+
+def compare_tracks(
+    ref_path: str,
+    ref_track: int,
+    other_path: str,
+    other_track: int,
+    offset: float,
+    ref_duration: float | None,
+    other_duration: float | None,
+    *,
+    scan_s: float | None = None,
+    sample_rate: int = 32000,
+    window_s: float = 3.0,
+    windows: int = 9,
+    jitter_ms: float = 30.0,
+    min_rms: float = 1e-4,
+    progress: Callable[[int, int], None] | None = None,
+) -> CompareResult:
+    """Measure how alike two already-aligned tracks actually sound.
+
+    ``offset`` is the delay (seconds, same convention as :func:`find_offset`'s
+    result) that already lines up ``other_path`` with ``ref_path``; this only
+    measures how well they then match, in ``windows`` short clips spread
+    across the overlap. Each window is compared at a small range of lags
+    (``jitter_ms``) around zero to absorb the residual imprecision of the
+    alignment step, not to re-search for a different offset.
+
+    ``scan_s`` bounds how much of the overlap the windows are spread across
+    (``None`` or ``<= 0`` means the whole overlap), mirroring ``sync``'s
+    ``--scan-seconds``.
+    """
+    lo_t = max(0.0, offset)
+    hi_candidates: list[float] = []
+    if ref_duration is not None and other_duration is not None:
+        hi_candidates.append(min(ref_duration, other_duration + offset))
+    if scan_s is not None and scan_s > 0:
+        hi_candidates.append(lo_t + scan_s)
+    hi_t = min(hi_candidates) if hi_candidates else lo_t + window_s * windows
+
+    if hi_t <= lo_t:
+        return CompareResult(similarity=0.0, offset=offset, windows=[])
+
+    margin = jitter_ms / 1000.0
+    starts = _anchor_positions(lo_t, hi_t, window_s, margin, windows)
+    if not starts:
+        # Overlap too short for the requested window/margin/count; fall back
+        # to a single window sized to whatever overlap there is.
+        starts = [lo_t]
+        window_s = max(0.1, min(window_s, hi_t - lo_t))
+
+    max_lag = max(1, int(round(margin * sample_rate)))
+    scored: list[WindowScore] = []
+    for index, t_start in enumerate(starts):
+        if progress is not None:
+            progress(index, len(starts))
+        try:
+            ref_wave = decode_waveform(
+                ref_path, ref_track, sample_rate,
+                duration=window_s + 2 * margin, start=t_start - margin,
+            )
+            other_wave = decode_waveform(
+                other_path, other_track, sample_rate,
+                duration=window_s, start=t_start - offset,
+            )
+        except AnalysisError:
+            scored.append(WindowScore(t_start, used=False))
+            continue
+        if (
+            len(other_wave) < sample_rate * window_s * 0.5
+            or _rms(ref_wave) < min_rms
+            or _rms(other_wave) < min_rms
+        ):
+            scored.append(WindowScore(t_start, used=False))
+            continue
+        corr = raw_correlation(ref_wave, other_wave, max_lag)
+        scored.append(WindowScore(t_start, correlation=corr, used=True))
+
+    usable = [w for w in scored if w.used]
+    if not usable:
+        return CompareResult(similarity=0.0, offset=offset, windows=scored)
+    similarity = float(np.median([max(0.0, w.correlation) for w in usable]))
+    return CompareResult(similarity=similarity, offset=offset, windows=scored)

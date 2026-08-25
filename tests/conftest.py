@@ -33,6 +33,11 @@ DRIFT_DELAY_S = 1.2  # file B's content also starts this late, in B's own timeli
 DRIFT_OFFSET_S = -float(DRIFT_RATIO) * DRIFT_DELAY_S  # what `sync` should measure
 DRIFT_SUB_TIMES = (8.0, 60.0, 112.0)  # subtitle cues, in file A's timeline
 
+# --- the `compare` fixtures: two same-language tracks that are either the
+# same dub twice, or two genuinely different dubs ---
+COMPARE_DUR_S = 30.0
+COMPARE_OFFSET_S = 0.5  # file B lags file A by this much
+
 _HAVE_FFMPEG = shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is not None
 _HAVE_MKVMERGE = shutil.which("mkvmerge") is not None
 
@@ -228,3 +233,57 @@ def media_dual(media, tmp_path_factory: pytest.TempPathFactory) -> dict[str, Pat
     file_b = root / "fileB_dual.mkv"
     _mux(file_b, [(wav_ger, "ger"), (wav_eng, "eng")], srt, "ger")
     return {"a": media["a"], "b": file_b, "root": root}
+
+
+def _compare_media(
+    tmp_path_factory: pytest.TempPathFactory, name: str, same_dub: bool
+) -> dict[str, Path]:
+    """Two 'por' tracks: a shared, bursty background (music/SFX stand-in,
+    driving the envelope alignment the same way `media`'s does) plus a
+    continuous white-noise foreground (dialogue stand-in) that is identical
+    on both sides when `same_dub`, independent otherwise.
+
+    The dialogue analogue is deliberately *continuous* rather than bursty: a
+    flat RMS envelope barely perturbs the envelope-based alignment (matching
+    `sync`'s premise that dialogue doesn't move the loudness contour much),
+    while still carrying real, tell-apart-able raw-waveform content for
+    `compare` to work with.
+    """
+    root = tmp_path_factory.mktemp(name)
+    n = int(COMPARE_DUR_S * SR)
+    rng = np.random.default_rng(123)
+    bed = _shared_background(rng, n)
+
+    dialogue_a = 0.2 * np.random.default_rng(501).standard_normal(n)
+    dialogue_b = dialogue_a if same_dub else 0.2 * np.random.default_rng(502).standard_normal(n)
+
+    audio_a = bed + dialogue_a
+    audio_b = _delay(bed, COMPARE_OFFSET_S) + _delay(dialogue_b, COMPARE_OFFSET_S)
+
+    wav_a, wav_b = root / "a.wav", root / "b.wav"
+    _write_wav(wav_a, audio_a)
+    _write_wav(wav_b, audio_b)
+    srt_a, srt_b = root / "a.srt", root / "b.srt"
+    _write_srt(srt_a, "a")
+    _write_srt(srt_b, "b")
+
+    file_a, file_b = root / "fileA.mkv", root / "fileB.mkv"
+    _mux(file_a, [(wav_a, "por")], srt_a, "por", duration=COMPARE_DUR_S)
+    _mux(file_b, [(wav_b, "por")], srt_b, "por", duration=COMPARE_DUR_S)
+    return {"a": file_a, "b": file_b, "root": root}
+
+
+@pytest.fixture(scope="session")
+def media_compare_same_dub(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
+    """Two releases carrying the *same* dub: identical dialogue, just delayed."""
+    if not _HAVE_FFMPEG:
+        pytest.skip("ffmpeg/ffprobe not installed")
+    return _compare_media(tmp_path_factory, "media_compare_same", same_dub=True)
+
+
+@pytest.fixture(scope="session")
+def media_compare_different_dubs(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
+    """Two genuinely different dubs: independent dialogue over a shared, quiet bed."""
+    if not _HAVE_FFMPEG:
+        pytest.skip("ffmpeg/ffprobe not installed")
+    return _compare_media(tmp_path_factory, "media_compare_diff", same_dub=False)

@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from audiosync.analysis import find_offset
+from audiosync.analysis import find_offset, raw_correlation
 
 
 def _random_envelope(n: int, seed: int = 7) -> np.ndarray:
@@ -54,3 +54,38 @@ def test_different_lengths():
     b = np.concatenate([np.zeros(100), a])[:1800]  # shorter and delayed
     res = find_offset(a, b, hop)
     assert res.offset == pytest.approx(-100 * hop, abs=hop / 2)
+
+
+# ---------------------------------------------------------------------------
+# raw_correlation (the fine-grained metric `compare` uses)
+
+
+def test_raw_correlation_identical_signal_is_one():
+    rng = np.random.default_rng(21)
+    x = rng.standard_normal(4000).astype(np.float32)
+    assert raw_correlation(x, x.copy(), max_lag=50) == pytest.approx(1.0, abs=1e-6)
+
+
+def test_raw_correlation_independent_noise_is_near_zero():
+    rng = np.random.default_rng(22)
+    a = rng.standard_normal(8000).astype(np.float32)
+    b = np.random.default_rng(23).standard_normal(8000).astype(np.float32)
+    assert abs(raw_correlation(a, b, max_lag=50)) < 0.1
+
+
+def test_raw_correlation_finds_the_peak_within_a_small_jitter_window():
+    rng = np.random.default_rng(24)
+    a = rng.standard_normal(4000).astype(np.float32)
+    shifted = np.concatenate([np.zeros(5, dtype=np.float32), a[:-5]])
+    assert raw_correlation(a, shifted, max_lag=10) == pytest.approx(1.0, abs=0.02)
+
+
+def test_raw_correlation_is_bounded():
+    rng = np.random.default_rng(25)
+    a = rng.standard_normal(500).astype(np.float32)
+    b = rng.uniform(-1, 1, 500).astype(np.float32)
+    assert -1.0 <= raw_correlation(a, b, max_lag=20) <= 1.0
+
+
+def test_raw_correlation_empty_window_is_zero():
+    assert raw_correlation(np.array([], dtype=np.float32), np.array([1.0], dtype=np.float32), 5) == 0.0

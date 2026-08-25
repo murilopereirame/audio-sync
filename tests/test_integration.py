@@ -1,5 +1,6 @@
 """End-to-end tests against real ffmpeg-generated media."""
 
+import json
 import re
 import subprocess
 from pathlib import Path
@@ -10,6 +11,7 @@ from audiosync.analysis import extract_envelope, find_offset
 from audiosync.cli import main
 from audiosync.probe import probe
 from tests.conftest import (
+    COMPARE_OFFSET_S,
     DRIFT_DUR_S,
     DRIFT_OFFSET_S,
     DRIFT_SUB_TIMES,
@@ -364,3 +366,96 @@ def test_dry_run_writes_nothing(media, tmp_path: Path, capsys):
     assert rc == 0
     assert not out.exists()
     assert "mkvmerge" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# compare: telling apart two same-language tracks that are really different dubs
+
+
+def _similarity(capsys, argv: list[str]) -> tuple[float, str]:
+    assert main(["compare", *argv]) == 0
+    out = capsys.readouterr().out
+    m = re.search(r"Similarity: ([\d.]+)", out)
+    assert m, out
+    return float(m.group(1)), out
+
+
+@requires_ffmpeg
+def test_compare_same_dub_scores_high(media_compare_same_dub, capsys):
+    sim, out = _similarity(capsys, [
+        str(media_compare_same_dub["a"]), str(media_compare_same_dub["b"]),
+        "--track-a", "0", "--track-b", "0",
+    ])
+    assert sim >= 0.7
+    # B's content already lags A's, so the detected offset advances it.
+    assert "advanced" in out
+    assert f"{COMPARE_OFFSET_S * 1000:.1f} ms" in out
+
+
+@requires_ffmpeg
+def test_compare_different_dubs_scores_meaningfully_lower(media_compare_different_dubs, capsys):
+    sim, _ = _similarity(capsys, [
+        str(media_compare_different_dubs["a"]), str(media_compare_different_dubs["b"]),
+        "--track-a", "0", "--track-b", "0",
+    ])
+    assert sim <= 0.6
+
+
+@requires_ffmpeg
+def test_compare_same_dub_beats_different_dubs(
+    media_compare_same_dub, media_compare_different_dubs, capsys
+):
+    same, _ = _similarity(capsys, [
+        str(media_compare_same_dub["a"]), str(media_compare_same_dub["b"]),
+        "--track-a", "0", "--track-b", "0",
+    ])
+    different, _ = _similarity(capsys, [
+        str(media_compare_different_dubs["a"]), str(media_compare_different_dubs["b"]),
+        "--track-a", "0", "--track-b", "0",
+    ])
+    assert same > different
+
+
+@requires_ffmpeg
+def test_compare_accepts_manual_offset(media_compare_same_dub, capsys):
+    # B's content already lags A's by COMPARE_OFFSET_S, so aligning it means
+    # advancing it -- a negative offset, same convention as `sync --offset-ms`.
+    sim, out = _similarity(capsys, [
+        str(media_compare_same_dub["a"]), str(media_compare_same_dub["b"]),
+        "--track-a", "0", "--track-b", "0",
+        "--offset-ms", str(-COMPARE_OFFSET_S * 1000),
+    ])
+    assert "Using manual offset" in out
+    assert sim >= 0.7
+
+
+@requires_ffmpeg
+def test_compare_json_output(media_compare_same_dub, capsys):
+    assert main([
+        "compare", str(media_compare_same_dub["a"]), str(media_compare_same_dub["b"]),
+        "--track-a", "0", "--track-b", "0", "--json",
+    ]) == 0
+    out = capsys.readouterr().out
+    payload = None
+    for line in out.splitlines():
+        line = line.strip()
+        if line.startswith("{"):
+            payload = json.loads(line)
+    assert payload is not None, out
+    assert payload["similarity"] >= 0.7
+    assert payload["track_a"] == "a:0" and payload["track_b"] == "a:0"
+
+
+@requires_ffmpeg
+def test_compare_bad_track_spec_fails(media_compare_same_dub):
+    rc = main([
+        "compare", str(media_compare_same_dub["a"]), str(media_compare_same_dub["b"]),
+        "--track-a", "9", "--track-b", "0",
+    ])
+    assert rc != 0
+
+
+def test_compare_requires_both_track_selectors():
+    # argparse rejects the missing --track-a/--track-b before any file is touched
+    with pytest.raises(SystemExit):
+        main(["compare", "a.mkv", "b.mkv"])
