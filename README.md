@@ -29,6 +29,11 @@ correlated automatically — dialogue then lines up too, not just music and
 effects, which makes the match considerably sharper. You can also name the
 correlation track of each file yourself (`--track-a` / `--track-b`).
 
+A separate `compare` command answers a different question: given two
+same-language tracks that ffprobe can't otherwise tell apart, are they
+*the same recording* or two different dubs? See
+[`compare`](#compare-telling-apart-two-same-language-tracks).
+
 Built for big files (design target: 2–25 GB):
 
 - Audio is streamed out of FFmpeg and reduced on the fly to a ~100 Hz
@@ -271,6 +276,60 @@ The whole relation between the two files is `t_ref = scale × t_other +
 offset`; `scale = 1` is the ordinary case and everything above is about
 finding out when it is not.
 
+## `compare`: telling apart two same-language tracks
+
+`sync`'s envelope correlation is deliberately robust across different dubs —
+music, effects and mix dynamics line up even when the dialogue does not —
+which is exactly what makes it useless for a narrower question: are these
+*two same-language tracks* the same recording, or two different dubs that
+just happen to share a language tag (no region, no distinguishing title —
+the one case ffprobe genuinely can't settle)? `compare` answers that:
+
+```sh
+audio-sync compare movie-a.mkv movie-b.mkv --track-a 0 --track-b 1
+```
+
+It aligns the two tracks the same way `sync` does (envelope correlation,
+then a 1 ms refinement pass — or skip that with `--offset-ms` if you already
+know the offset), then looks at the **raw waveform**, not the envelope, in
+several short windows spread across the overlap, and reports a
+`Similarity: 0.NN` line (`0.0` nothing alike, `1.0` the same recording) —
+the one line meant to be machine-parsed; everything else on stdout is for a
+human reading the log. Two encodes of the same dub correlate highly in
+nearly every window; two different dubs only correlate where they share
+music or effects, not during dialogue, which a per-window aggregate (the
+median) picks up on far better than a single whole-file number would.
+
+```sh
+# machine-readable
+audio-sync compare movie-a.mkv movie-b.mkv --track-a 0 --track-b 1 --json
+# {"similarity": 0.42, "offset_ms": -430.0, "windows_used": 9, ...}
+```
+
+Options (`compare`):
+
+| Option | Meaning |
+| --- | --- |
+| `--track-a SEL` / `--track-b SEL` | Audio track of each file to compare (required): index (`0`, `1`, …) or language code (`eng`). |
+| `--offset-ms MS` | Skip offset detection and shift file B's track by this many ms before comparing (positive = delay), same sign convention as `sync --offset-ms`. |
+| `--scan-seconds S` | How much of each file the comparison windows are spread across; `0` = whole file (default 120 — this only ever runs on a handful of already-short-listed pairs, not every job). |
+| `--sample-rate HZ` | Analysis decode rate (default 32000 — higher than `sync`'s 8000, since this needs the dialogue detail an envelope comparison throws away). |
+| `--max-offset S` | Constrain the offset search to ±S seconds. |
+| `--window-seconds S` | Length of each comparison window (default 3). |
+| `--windows N` | How many windows are compared and aggregated (default 9). |
+| `--json` | Also print a single-line JSON object (`similarity`, `offset_ms`, `windows_used`/`windows_total`, `sample_rate`, `track_a`, `track_b`). |
+
+Exit code is `0` on success and non-zero on failure (bad track spec, no
+usable comparison window, an ffmpeg error), the same convention as `sync`
+and `tracks` — a caller that doesn't have `compare` available, or gets a
+non-zero exit from it, can safely fall back to whatever it did before.
+
+There's no one right threshold — it depends how conservative you want to be
+about calling two tracks "the same". As a starting point, something in the
+`0.6`–`0.7` range comfortably separates "same dub, re-encoded" from
+"different dub, same film" in manual testing; tune it against your own
+material before relying on it.
+
 ## Development
 
 ```sh
@@ -283,4 +342,7 @@ files with FFmpeg and verify the detected offset and the alignment of the
 muxed output. One fixture is a synthetic PAL speedup — same material, 24 fps
 against 25 fps — used to check that the ratio is recovered exactly and that
 the merged output still lines up at the *end* of the file, not just at the
-start. The muxing tests additionally require `mkvmerge`.
+start. Two more fixtures back the `compare` tests: same shared background
+and either identical or independent "dialogue", to check that a same-dub
+pair scores high and a different-dub pair scores meaningfully lower. The
+muxing tests additionally require `mkvmerge`.

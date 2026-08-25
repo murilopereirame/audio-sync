@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import shlex
 import sys
 from dataclasses import dataclass, field
@@ -13,7 +14,9 @@ import numpy as np
 from . import __version__
 from .analysis import (
     AnalysisError,
+    CompareResult,
     DriftResult,
+    compare_tracks,
     extract_envelope,
     find_offset,
     measure_drift,
@@ -764,6 +767,101 @@ def _report_frame_rates(
 
 
 # ---------------------------------------------------------------------------
+# compare command
+#
+# Answers a narrower question than sync: given two audio tracks ffprobe can't
+# tell apart (same language, no distinguishing region or title), are they the
+# *same recording* or two different dubs? Reuses sync's envelope-based offset
+# detection to align them, then measures fine-grained waveform similarity at
+# that alignment -- see analysis.compare_tracks for why that has to be a
+# different metric than the envelope correlation sync uses.
+
+
+def _compare_offset(
+    args: argparse.Namespace, info_a: MediaInfo, info_b: MediaInfo, track_a: Track, track_b: Track
+) -> tuple[float, bool]:
+    """The constant delay between the two tracks, and whether the match looked weak."""
+    if args.offset_ms is not None:
+        offset = args.offset_ms / 1000.0
+        print(f"Using manual offset: {args.offset_ms:+.1f} ms")
+        return offset, False
+
+    scan = args.scan_seconds if args.scan_seconds > 0 else None
+    scan_note = f"first {scan:.0f} s" if scan else "entire file"
+    print(f"Aligning tracks (loudness envelope, {scan_note})...")
+    env_a = extract_envelope(info_a.path, track_a.type_index, args.sample_rate, 10.0, duration=scan)
+    env_b = extract_envelope(info_b.path, track_b.type_index, args.sample_rate, 10.0, duration=scan)
+    baseline = find_offset(env_a, env_b, 0.01, max_lag_s=args.max_offset)
+    print(f"Coarse offset: {baseline.offset * 1000:+.1f} ms "
+          f"(score {baseline.score:.2f}, peak ratio {baseline.peak_ratio:.2f})")
+    weak = baseline.score < 0.25 or baseline.peak_ratio < 1.2
+
+    refined = refine_offset(
+        info_a.path, track_a.type_index, info_b.path, track_b.type_index,
+        baseline.offset, info_a.duration, info_b.duration, sample_rate=args.sample_rate,
+    )
+    if refined is None:
+        print("Refinement inconclusive; keeping the coarse offset.")
+        return baseline.offset, weak
+    print(f"Refined offset: {refined * 1000:+.1f} ms (1 ms resolution pass)")
+    return refined, weak
+
+
+def cmd_compare(args: argparse.Namespace) -> int:
+    info_a, info_b = probe(args.file_a), probe(args.file_b)
+    track_a = resolve_audio_track(info_a, args.track_a)
+    track_b = resolve_audio_track(info_b, args.track_b)
+
+    print(f"File A: {info_a.path}  (audio {track_a.selector}, {track_a.describe()})")
+    print(f"File B: {info_b.path}  (audio {track_b.selector}, {track_b.describe()})")
+
+    offset, weak = _compare_offset(args, info_a, info_b, track_a, track_b)
+    direction = "delayed" if offset >= 0 else "advanced"
+    print(f"File B's track is {direction} by {abs(offset) * 1000:.1f} ms relative to file A's.")
+    if weak:
+        print("warning: the alignment above looked weak; the similarity score below "
+              "may not be meaningful. Consider --offset-ms if you already know it.",
+              file=sys.stderr)
+
+    scan = args.scan_seconds if args.scan_seconds > 0 else None
+    print(f"\nComparing raw waveform similarity in {args.windows} window(s) of "
+          f"{args.window_seconds:g} s each, at {args.sample_rate} Hz...")
+    result: CompareResult = compare_tracks(
+        info_a.path, track_a.type_index, info_b.path, track_b.type_index, offset,
+        info_a.duration, info_b.duration,
+        scan_s=scan, sample_rate=args.sample_rate,
+        window_s=args.window_seconds, windows=args.windows,
+    )
+    used = result.usable_windows
+    print(f"Windows usable: {len(used)}/{len(result.windows)}")
+    if used:
+        scores = ", ".join(f"{w.correlation:.2f}" for w in used)
+        print(f"Per-window correlation: {scores}")
+    if not used:
+        print("error: no usable comparison window (tracks may not overlap, or are silent "
+              "wherever they were sampled)", file=sys.stderr)
+        return 1
+    if len(used) < 2:
+        print("warning: only one usable window; the similarity score is not very solid.",
+              file=sys.stderr)
+
+    print(f"\nSimilarity: {result.similarity:.2f}")
+
+    if args.json:
+        payload = {
+            "similarity": round(result.similarity, 4),
+            "offset_ms": offset * 1000.0,
+            "windows_used": len(used),
+            "windows_total": len(result.windows),
+            "sample_rate": args.sample_rate,
+            "track_a": track_a.selector,
+            "track_b": track_b.selector,
+        }
+        print(json.dumps(payload))
+    return 0
+
+
+# ---------------------------------------------------------------------------
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -898,6 +996,48 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--dry-run", action="store_true",
                         help="analyze and print the ffmpeg command without writing output")
     p_sync.set_defaults(func=cmd_sync)
+
+    p_compare = sub.add_parser(
+        "compare",
+        help="measure how similar two same-language audio tracks actually are",
+        description="Given two audio tracks that ffprobe cannot tell apart (same "
+                    "language tag, no distinguishing region or title), measure whether "
+                    "they are the same recording or two different dubs. sync's offset "
+                    "correlation is deliberately robust across different dubs of the "
+                    "same film -- music and effects line up even when the dialogue "
+                    "does not -- which makes it useless for this question; compare "
+                    "aligns the tracks the same way sync does, then looks at the raw "
+                    "waveform in several short windows and reports how alike they "
+                    "actually are.",
+    )
+    p_compare.add_argument("file_a", help="file A")
+    p_compare.add_argument("file_b", help="file B")
+    p_compare.add_argument("--track-a", metavar="SEL", required=True,
+                           help="audio track of file A to compare: per-type index "
+                                "('0', '1') or language code ('eng')")
+    p_compare.add_argument("--track-b", metavar="SEL", required=True,
+                           help="audio track of file B to compare")
+    p_compare.add_argument("--offset-ms", type=float, default=None, metavar="MS",
+                           help="skip offset detection and shift file B's track by this "
+                                "many milliseconds before comparing (positive = delay), "
+                                "same sign convention as `sync --offset-ms`")
+    p_compare.add_argument("--scan-seconds", type=float, default=120.0, metavar="S",
+                           help="how much of each file the comparison windows are "
+                                "spread across; 0 = whole file (default: 120)")
+    p_compare.add_argument("--sample-rate", type=int, default=32000, metavar="HZ",
+                           help="analysis decode rate in Hz (default: 32000 -- higher "
+                                "than sync's 8000, since this needs the dialogue detail "
+                                "an envelope comparison throws away)")
+    p_compare.add_argument("--max-offset", type=float, default=None, metavar="S",
+                           help="limit the offset search to +/- this many seconds")
+    p_compare.add_argument("--window-seconds", type=float, default=3.0, metavar="S",
+                           help="length of each comparison window (default: 3)")
+    p_compare.add_argument("--windows", type=int, default=9, metavar="N",
+                           help="how many windows spread across the overlap are "
+                                "compared and aggregated (default: 9)")
+    p_compare.add_argument("--json", action="store_true",
+                           help="also print a single-line JSON object with the result")
+    p_compare.set_defaults(func=cmd_compare)
     return parser
 
 
